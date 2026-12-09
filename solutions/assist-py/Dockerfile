@@ -2,7 +2,7 @@ FROM python:3.11-slim
 LABEL maintainer="pantyukhov@lab.local"
 LABEL version="1.0"
 WORKDIR /app
-ENV PORT=5467
+ENV PORT=8037
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 COPY . .
