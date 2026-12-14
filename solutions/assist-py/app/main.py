@@ -1,3 +1,6 @@
+import json
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from contextlib import asynccontextmanager
 import asyncpg
 from fastapi import HTTPException
@@ -6,6 +9,10 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 import os
 import httpx
+
+CACHE_TTL = int(os.getenv("CACHE_TTL", "120"))
+if CACHE_TTL <= 0:
+    raise ValueError("CACHE_TTL must be positive")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -32,7 +39,15 @@ async def lifespan(app: FastAPI):
                 """
             )
         app.state.db_pool = pool
-        yield
+        async with Redis.from_url(
+            os.environ["REDIS_URL"],
+            decode_responses=True,
+            socket_connect_timeout=3,
+            socket_timeout=3,
+        ) as redis_client:
+            await redis_client.ping()
+            app.state.redis = redis_client
+            yield
     finally:
         await pool.close()
 
@@ -64,9 +79,10 @@ async def health():
     try:
         async with app.state.db_pool.acquire(timeout=5) as connection:
             await connection.fetchval("SELECT 1")
-    except (asyncpg.PostgresError, OSError, TimeoutError) as error:
-        raise HTTPException(status_code=503, detail="Database unavailable") from error
-    return {"status": "healthy", "owner": OWNER, "database": "connected"}
+        await app.state.redis.ping()
+    except (asyncpg.PostgresError, RedisError, OSError, TimeoutError) as error:
+        raise HTTPException(status_code=503, detail="Database or cache unavailable") from error
+    return {"status": "healthy", "owner": OWNER, "database": "connected", "redis": "connected"}
 
 
 @app.get("/me")
@@ -104,8 +120,7 @@ WEATHER_CODES: dict[int, str] = {
 }
 
 
-@app.get("/weather/{city}")
-async def weather(city: str):
+async def fetch_weather(city: str):
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             geo_resp = await client.get(
@@ -146,6 +161,44 @@ async def weather(city: str):
             }
     except Exception as e:
         return {"error": f"Failed to get weather: {type(e).__name__}: {e}"}
+
+
+@app.get("/weather/{city}")
+async def weather(city: str):
+    cache_key = f"weather:{OWNER}:{city.strip().lower()}"
+    cached = await app.state.redis.get(cache_key)
+    if cached is not None:
+        result = json.loads(cached)
+        result["source"] = "cache"
+        return result
+
+    result = await fetch_weather(city)
+    if "error" in result:
+        return result
+
+    result["source"] = "api"
+    await app.state.redis.setex(
+        cache_key,
+        CACHE_TTL,
+        json.dumps(result, ensure_ascii=False),
+    )
+    return result
+
+
+@app.get("/cache/stats")
+async def cache_stats():
+    prefix = f"weather:{OWNER}:"
+    cities = [
+        key[len(prefix):]
+        async for key in app.state.redis.scan_iter(match=prefix + "*")
+    ]
+    return {
+        "owner": OWNER,
+        "ttl_seconds": CACHE_TTL,
+        "cached_count": len(cities),
+        "cached_cities": sorted(cities),
+    }
+
 
 
 @app.post("/notes")
