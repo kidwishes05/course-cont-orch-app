@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pantyukhov-config
+  namespace: pantyukhov-lab5
+data:
+  APP_OWNER: "pantyukhov"
+  PORT: "8037"
+  POSTGRES_USER: "user_472337"
+  POSTGRES_DB: "pantyukhov37"
+  REDIS_URL: "redis://pantyukhov-redis:6379/0"
+  CACHE_TTL: "120"

@@ -1,3 +1,5 @@
+import socket
+from datetime import datetime, timezone
 import json
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
@@ -69,6 +71,8 @@ async def root():
     return {
         "message": f"👋 Привет, {OWNER}!",
         "service": "personal-assistant",
+        "hostname": socket.gethostname(),
+        "server_time": datetime.now(timezone.utc).isoformat(),
         "version": "1.0",
         "endpoints": ["/me", "/notes", "/weather/{city}", "/secret/{key}"],
     }
@@ -82,7 +86,7 @@ async def health():
         await app.state.redis.ping()
     except (asyncpg.PostgresError, RedisError, OSError, TimeoutError) as error:
         raise HTTPException(status_code=503, detail="Database or cache unavailable") from error
-    return {"status": "healthy", "owner": OWNER, "database": "connected", "redis": "connected"}
+    return {"status": "healthy", "owner": OWNER, "database": "connected", "redis": True, "hostname": socket.gethostname(), "server_time": datetime.now(timezone.utc).isoformat()}
 
 
 @app.get("/me")

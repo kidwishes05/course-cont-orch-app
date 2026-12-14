@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: pantyukhov-postgres
+  namespace: pantyukhov-lab5
+spec:
+  type: ClusterIP
+  selector:
+    app: pantyukhov-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432

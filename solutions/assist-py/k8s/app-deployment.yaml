@@ -1,0 +1,51 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pantyukhov-assistant
+  namespace: pantyukhov-lab5
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pantyukhov-assistant
+  template:
+    metadata:
+      labels:
+        app: pantyukhov-assistant
+    spec:
+      containers:
+        - name: app
+          image: pantyukhov-assistant:lab5
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8037
+          envFrom:
+            - configMapRef:
+                name: pantyukhov-config
+            - secretRef:
+                name: pantyukhov-secret
+          env:
+            - name: DATABASE_URL
+              value: "postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@pantyukhov-postgres:5432/$(POSTGRES_DB)"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
