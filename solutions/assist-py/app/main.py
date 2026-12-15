@@ -69,7 +69,7 @@ class Note(BaseModel):
 @app.get("/")
 async def root():
     return {
-        "message": f"👋 Привет, {OWNER}!",
+        "message": f"👋 Привет, {OWNER}! ЛР6: обновление через CI/CD.",
         "service": "personal-assistant",
         "hostname": socket.gethostname(),
         "server_time": datetime.now(timezone.utc).isoformat(),

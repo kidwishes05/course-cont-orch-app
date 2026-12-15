@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: pantyukhov-postgres
-  namespace: pantyukhov-lab5
+  namespace: pantyukhov-lab6
 spec:
   replicas: 1
   strategy:
@@ -15,6 +15,8 @@ spec:
       labels:
         app: pantyukhov-postgres
     spec:
+      nodeSelector:
+        role: db
       containers:
         - name: postgres
           image: postgres:15

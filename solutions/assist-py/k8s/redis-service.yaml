@@ -2,7 +2,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: pantyukhov-redis
-  namespace: pantyukhov-lab5
+  namespace: pantyukhov-lab6
 spec:
   type: ClusterIP
   selector:

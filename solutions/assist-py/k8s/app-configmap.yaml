@@ -2,7 +2,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: pantyukhov-config
-  namespace: pantyukhov-lab5
+  namespace: pantyukhov-lab6
 data:
   APP_OWNER: "pantyukhov"
   PORT: "8037"

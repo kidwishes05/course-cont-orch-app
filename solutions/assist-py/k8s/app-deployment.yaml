@@ -2,9 +2,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: pantyukhov-assistant
-  namespace: pantyukhov-lab5
+  namespace: pantyukhov-lab6
 spec:
-  replicas: 1
+  replicas: 4
   selector:
     matchLabels:
       app: pantyukhov-assistant
@@ -13,9 +13,16 @@ spec:
       labels:
         app: pantyukhov-assistant
     spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: pantyukhov-assistant
       containers:
         - name: app
-          image: pantyukhov-assistant:lab5
+          image: ghcr.io/kidwishes05/course-cont-orch-app:sha-bcedafa
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
