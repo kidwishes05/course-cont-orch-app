@@ -1,0 +1,106 @@
+cd ~/course-cont-orch-app/solutions/assist-py
+git status --short --branch
+git branch --list lab-3
+git switch -c lab-3
+mkdir -p ~/course-cont-orch-app/solutions/reports/lab-3/code/before-db
+cp -n app/main.py requirements.txt Dockerfile Dockerfile.optimized ~/course-cont-orch-app/solutions/reports/lab-3/code/before-db/
+
+docker volume create pantyukhov-pgdata
+docker volume ls --filter "name=pantyukhov-pgdata"
+docker volume inspect pantyukhov-pgdata
+
+docker stop pantyukhov-assistant-final
+docker run -d --name pantyukhov-postgres -e POSTGRES_USER=user_472337 -e POSTGRES_PASSWORD=pgpass_472337 -e POSTGRES_DB=pantyukhov37 -v pantyukhov-pgdata:/var/lib/postgresql/data -p 5467:5432 postgres:15
+sleep 15
+docker exec pantyukhov-postgres pg_isready -U user_472337 -d pantyukhov37
+
+grep -qxF 'asyncpg==0.30.0' requirements.txt || printf '\n%s\n' 'asyncpg==0.30.0' >> requirements.txt
+sed -i 's/^ENV PORT=5467$/ENV PORT=8037/' Dockerfile Dockerfile.optimized
+
+cp -- /mnt/c/Users/omen/Documents/Edu/enable_postgres.py ../reports/lab-3/code/enable_postgres.py
+cmp /mnt/c/Users/omen/Documents/Edu/enable_postgres.py ../reports/lab-3/code/enable_postgres.py
+python3 ../reports/lab-3/code/enable_postgres.py
+python3 -m py_compile app/main.py
+
+docker tag pantyukhov-assistant:v3 pantyukhov-assistant:lab2-v3
+docker build -t pantyukhov-assistant:v3 .
+docker run --rm --entrypoint python pantyukhov-assistant:v3 -c 'import os, asyncpg; print("PORT=" + os.environ["PORT"]); print("asyncpg=" + asyncpg.__version__)'
+
+docker run -d --name pantyukhov-assistant -p 8037:8037 -e APP_OWNER=pantyukhov -e APP_SECRET=secret37pantyukhov --add-host=host.docker.internal:host-gateway -e DATABASE_URL="postgresql://user_472337:pgpass_472337@host.docker.internal:5467/pantyukhov37" pantyukhov-assistant:v3
+sleep 5
+
+curl -sS -w '\n' http://localhost:8037/
+curl -sS -w '\n' http://localhost:8037/health
+curl -sS -w '\n' -X POST http://localhost:8037/notes -H "Content-Type: application/json" -d '{"text":"ЛР3: данные в БД"}'
+curl -sS -w '\n' http://localhost:8037/notes
+
+/health:
+{"status":"healthy","owner":"pantyukhov","database":"connected"}
+POST /notes:
+{"status":"saved","note_id":1,"total":1}
+GET /notes:
+{"notes":["ЛР3: данные в БД"],"count":1}
+
+docker inspect pantyukhov-assistant --format 'ID={{.Id}} Created={{.Created}}'
+docker stop pantyukhov-assistant
+docker rm pantyukhov-assistant
+
+docker run -d --name pantyukhov-assistant -p 8037:8037 -e APP_OWNER=pantyukhov -e APP_SECRET=secret37pantyukhov --add-host=host.docker.internal:host-gateway -e DATABASE_URL="postgresql://user_472337:pgpass_472337@host.docker.internal:5467/pantyukhov37" pantyukhov-assistant:v3
+sleep 5
+docker inspect pantyukhov-assistant --format 'ID={{.Id}} Created={{.Created}}'
+
+echo "========================================" && echo "Тест персистентности: $(date '+%d.%m.%Y %H:%M:%S')" && echo "$(whoami)@$(hostname)" && echo "========================================" && curl -fsS http://localhost:8037/notes | python3 -m json.tool --no-ensure-ascii
+
+mkdir -p config
+printf '%s\n' 'max_notes_per_user=100' 'enable_weather_api=true' 'maintenance_mode=false' 'owner=pantyukhov' > config/app.conf
+docker stop pantyukhov-assistant
+
+docker run -d --name pantyukhov-assistant-config -p 8037:8037 -e APP_OWNER=pantyukhov -e APP_SECRET=secret37pantyukhov --add-host=host.docker.internal:host-gateway -e DATABASE_URL="postgresql://user_472337:pgpass_472337@host.docker.internal:5467/pantyukhov37" -v "$(pwd)/config:/app/config:ro" pantyukhov-assistant:v3
+
+docker exec -it pantyukhov-assistant-config sh
+cat /app/config/app.conf
+exit
+
+max_notes_per_user=100
+enable_weather_api=true
+maintenance_mode=false
+owner=pantyukhov
+
+sed -i 's/^maintenance_mode=false$/maintenance_mode=true/' config/app.conf
+docker restart pantyukhov-assistant-config
+docker exec pantyukhov-assistant-config cat /app/config/app.conf
+
+docker network create pantyukhov-backend
+docker network ls --filter "name=pantyukhov-backend"
+docker network inspect pantyukhov-backend --format 'Name={{.Name}} Driver={{.Driver}} Internal={{.Internal}}'
+docker inspect pantyukhov-postgres --format '{{range .Mounts}}{{println .Type .Name .Destination}}{{end}}'
+
+docker exec pantyukhov-postgres psql -U user_472337 -d pantyukhov37 -P pager=off -c "SELECT id, owner, text FROM notes ORDER BY id;"
+
+docker stop pantyukhov-assistant-config pantyukhov-postgres
+docker rm pantyukhov-assistant-config pantyukhov-postgres pantyukhov-assistant
+
+docker run -d --name pantyukhov-postgres --network pantyukhov-backend -e POSTGRES_USER=user_472337 -e POSTGRES_PASSWORD=pgpass_472337 -e POSTGRES_DB=pantyukhov37 -v pantyukhov-pgdata:/var/lib/postgresql/data postgres:15
+sleep 5
+docker exec pantyukhov-postgres pg_isready -U user_472337 -d pantyukhov37
+docker exec pantyukhov-postgres psql -U user_472337 -d pantyukhov37 -P pager=off -c "SELECT id, owner, text FROM notes ORDER BY id;"
+
+docker run -d --name pantyukhov-assistant --network pantyukhov-backend -p 8037:8037 -e APP_OWNER=pantyukhov -e APP_SECRET=secret37pantyukhov -e DATABASE_URL="postgresql://user_472337:pgpass_472337@pantyukhov-postgres:5432/pantyukhov37" -v "$(pwd)/config:/app/config:ro" pantyukhov-assistant:v3
+sleep 5
+curl -sS -w '\n' http://localhost:8037/health
+curl -sS -w '\n' http://localhost:8037/notes
+
+curl -sS -w '\n' -X POST http://localhost:8037/notes -H "Content-Type: application/json" -d '{"text":"ЛР3: сеть работает!"}'
+curl -sS -w '\n' http://localhost:8037/notes
+
+docker run --rm alpine:3.18 ping -c 2 -W 2 pantyukhov-postgres
+docker run --rm --network pantyukhov-backend alpine:3.18 ping -c 2 -W 2 pantyukhov-postgres
+
+echo "========================================" && echo "ЛР3 завершена: $(date '+%d.%m.%Y %H:%M:%S')" && echo "Студент: $(whoami)@$(hostname)" && echo "========================================" && echo "" && echo "Контейнеры:" && docker ps --filter "name=pantyukhov-" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" && echo "" && echo "Volumes:" && docker volume ls --filter "name=pantyukhov-" && echo "" && echo "Сети:" && docker network ls --filter "name=pantyukhov-"
+
+git add -- Dockerfile Dockerfile.optimized app/main.py requirements.txt config/app.conf
+git diff --cached --stat
+git diff --cached --check
+git commit -m "lab3: add PostgreSQL persistence and bind mount"
+git log -1 --oneline
+git push -u origin lab-3

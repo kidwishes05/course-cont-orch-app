@@ -1,0 +1,257 @@
+\reportelement{Введение}
+Цель работы — подключить PostgreSQL к приложению, хранить заметки вне контейнера приложения, проверить сохранность данных при пересоздании контейнеров и настроить пользовательскую сеть Docker. Работа выполнена 9 декабря 2026 года в Ubuntu под WSL2 на Windows 11 Home с Docker Engine 29.10.1.
+
+\begin{table}[H]
+\caption{Персональные параметры}
+\begin{tabularx}{\textwidth}{|p{0.33\textwidth}|X|}\hline
+Параметр & Значение\\\hline
+ФИО & Пантюхов Артём Алексеевич\\\hline
+ИСУ, группа & 472337, K3321\\\hline
+Порт PostgreSQL на хосте & 5430 + 37 = 5467\\\hline
+Порт приложения & 8000 + 37 = 8037\\\hline
+Префикс & pantyukhov\\\hline
+Учебный ключ & secret37pantyukhov\\\hline
+База данных & pantyukhov37\\\hline
+Пользователь БД & user\_472337\\\hline
+Учебный пароль БД & pgpass\_472337\\\hline
+Пользователь и хост & kidwishes05@DESKTOP-FU6J4OH\\\hline
+\end{tabularx}
+\end{table}
+Имя БД выбрано по таблице персональных параметров: фамилия и последние две цифры ИСУ. В примерах задания встречается assistant\_<цифры>; во всех фактически выполненных командах последовательно использовалось pantyukhov37. Рабочая ветка: \url{https://github.com/kidwishes05/course-cont-orch-app/tree/lab-3}.
+
+\chapter{ПОДГОТОВКА И ЗАПУСК БД}
+\section{Ветка, исходники и резервные копии}
+\begin{code}
+cd ~/course-cont-orch-app/solutions/assist-py
+git status --short --branch
+git branch --list lab-3
+git switch -c lab-3
+mkdir -p ~/course-cont-orch-app/solutions/reports/lab-3/code/before-db
+cp -n app/main.py requirements.txt Dockerfile Dockerfile.optimized ~/course-cont-orch-app/solutions/reports/lab-3/code/before-db/
+\end{code}
+Создана локальная ветка lab-3 от текущей lab-2. Перед изменениями сохранены четыре исходных файла. В приложении ЛР2 заметки находились в списке Python, поэтому одного задания DATABASE\_URL было недостаточно: понадобилась реализация работы с PostgreSQL.
+
+\section{Именованный том и первоначальный запуск PostgreSQL}
+\begin{code}
+docker volume create pantyukhov-pgdata
+docker volume ls --filter "name=pantyukhov-pgdata"
+docker volume inspect pantyukhov-pgdata
+\end{code}
+Создан том с драйвером local и Mountpoint /var/lib/docker/volumes/pantyukhov-pgdata/\_data в среде движка Docker. Это управляемое Docker хранилище, которое подключается независимо от конкретного контейнера.
+
+\reportscreenshot{screenshots/8.png}{Создание и параметры именованного тома}{fig:8}
+\begin{code}
+docker stop pantyukhov-assistant-final
+docker run -d --name pantyukhov-postgres -e POSTGRES_USER=user_472337 -e POSTGRES_PASSWORD=pgpass_472337 -e POSTGRES_DB=pantyukhov37 -v pantyukhov-pgdata:/var/lib/postgresql/data -p 5467:5432 postgres:15
+sleep 15
+docker exec pantyukhov-postgres pg_isready -U user_472337 -d pantyukhov37
+\end{code}
+Приложение ЛР2 остановлено для освобождения порта 5467. PostgreSQL запущен с именованным томом в /var/lib/postgresql/data; получено accepting connections. Это проверка готовности сервера, а успешность SQL-операций далее подтверждена отдельно.
+
+\reportscreenshot{screenshots/9.png}{Первый запуск PostgreSQL с публикацией порта 5467}{fig:9}
+\section{Персональный порт хоста и внутренний порт контейнера}
+\begin{table}[H]
+\caption{Два способа подключения к PostgreSQL}
+\begin{tabularx}{\textwidth}{|p{0.33\textwidth}|X|}\hline
+Параметр & Значение\\\hline
+Публикация порта в этапе 1 & -p 5467:5432: слева персональный порт хоста, справа внутренний порт PostgreSQL\\\hline
+Приложение через хост & host.docker.internal:5467/pantyukhov37\\\hline
+Приложение в пользовательской сети & pantyukhov-postgres:5432/pantyukhov37\\\hline
+Доступ к приложению & localhost:8037 на хосте $\rightarrow$ порт 8037 контейнера\\\hline
+\end{tabularx}
+\end{table}
+Предупреждение задания о порте 5432 относится к подмене персонального порта хоста стандартным значением. Внутренний порт 5432 явно используется в примерах задания и не нарушает персонализацию. Поэтому -p 5467:5432 корректен. После перехода в пользовательскую сеть публикация порта БД на хост убрана, а в DATABASE\_URL используется её внутренний порт 5432. Это различие важно для интерпретации всех дальнейших скриншотов.
+
+\section{Доработка кода для PostgreSQL}
+\begin{code}
+grep -qxF 'asyncpg==0.30.0' requirements.txt || printf '\n%s\n' 'asyncpg==0.30.0' >> requirements.txt
+sed -i 's/^ENV PORT=5467$/ENV PORT=8037/' Dockerfile Dockerfile.optimized
+\end{code}
+Добавлен драйвер asyncpg 0.30.0; в обоих Dockerfile установлен PORT=8037. Скрипт enable\_postgres.py изменил app/main.py: добавил lifespan с пулом подключений, создание таблицы notes, SQL-операции записи и чтения и проверку SELECT 1 в /health. Прочие маршруты сохранены. Фрагменты изменений и сам скрипт приложены в code/.
+
+\pagebreak
+
+\begin{code}
+cp -- /mnt/c/Users/omen/Documents/Edu/enable_postgres.py ../reports/lab-3/code/enable_postgres.py
+cmp /mnt/c/Users/omen/Documents/Edu/enable_postgres.py ../reports/lab-3/code/enable_postgres.py
+python3 ../reports/lab-3/code/enable_postgres.py
+python3 -m py_compile app/main.py
+\end{code}
+Сравнение копии и проверка синтаксиса завершились без сообщений об ошибках. Проверка синтаксиса не доказывает работу БД; она была проверена следующими запросами. SQL-параметры передаются через \$1 и \$2 отдельно от текста запроса, чтение заметок ограничено владельцем и упорядочено по id.
+
+\reportscreenshot{screenshots/13.png}{Изменение кода и проверка синтаксиса}{fig:13}
+\begin{code}
+docker tag pantyukhov-assistant:v3 pantyukhov-assistant:lab2-v3
+docker build -t pantyukhov-assistant:v3 .
+docker run --rm --entrypoint python pantyukhov-assistant:v3 -c 'import os, asyncpg; print("PORT=" + os.environ["PORT"]); print("asyncpg=" + asyncpg.__version__)'
+\end{code}
+Старый v3 сохранён дополнительным тегом lab2-v3. Сборка нового v3 завершена; одноразовая проверка подтвердила PORT=8037 и asyncpg=0.30.0. Для v3 использован обычный Dockerfile, поэтому healthcheck из Dockerfile.optimized в этот образ не добавлялся. HTTP-маршрут /health существует независимо от Docker HEALTHCHECK.
+
+\section{Первый запуск приложения и HTTP-проверки}
+\begin{code}
+docker run -d --name pantyukhov-assistant -p 8037:8037 -e APP_OWNER=pantyukhov -e APP_SECRET=secret37pantyukhov --add-host=host.docker.internal:host-gateway -e DATABASE_URL="postgresql://user_472337:pgpass_472337@host.docker.internal:5467/pantyukhov37" pantyukhov-assistant:v3
+sleep 5
+\end{code}
+На первом этапе приложение использует адрес хоста и опубликованный порт 5467. Параметр --add-host связывает host.docker.internal с host-gateway. DATABASE\_URL содержит пользователя, учебный пароль, адрес, порт и имя базы; приложению он передаётся при запуске.
+
+\begin{code}
+curl -sS -w '\n' http://localhost:8037/
+curl -sS -w '\n' http://localhost:8037/health
+curl -sS -w '\n' -X POST http://localhost:8037/notes -H "Content-Type: application/json" -d '{"text":"ЛР3: данные в БД"}'
+curl -sS -w '\n' http://localhost:8037/notes
+\end{code}
+\begin{code}
+/health:
+{"status":"healthy","owner":"pantyukhov","database":"connected"}
+POST /notes:
+{"status":"saved","note_id":1,"total":1}
+GET /notes:
+{"notes":["ЛР3: данные в БД"],"count":1}
+\end{code}
+Главная страница вернула приветствие владельцу pantyukhov. Четыре HTTP-запроса подтвердили подключение БД, создание записи и её чтение. В отличие от списка Python, идентификатор выдаёт PostgreSQL; первая запись получила id=1.
+
+\reportscreenshot{screenshots/1.png}{Первичная проверка четырёх HTTP-запросов и запись заметки}{fig:1}
+\chapter{ТЕСТ ПЕРСИСТЕНТНОСТИ ПРИЛОЖЕНИЯ}
+\section{Удаление и создание нового контейнера}
+\begin{code}
+docker inspect pantyukhov-assistant --format 'ID={{.Id}} Created={{.Created}}'
+docker stop pantyukhov-assistant
+docker rm pantyukhov-assistant
+\end{code}
+Старый ID приложения начинался с 21b541748337. PostgreSQL продолжал работать, том не удалялся. Затем создан новый контейнер с тем же именем и подключением:
+
+\begin{code}
+docker run -d --name pantyukhov-assistant -p 8037:8037 -e APP_OWNER=pantyukhov -e APP_SECRET=secret37pantyukhov --add-host=host.docker.internal:host-gateway -e DATABASE_URL="postgresql://user_472337:pgpass_472337@host.docker.internal:5467/pantyukhov37" pantyukhov-assistant:v3
+sleep 5
+docker inspect pantyukhov-assistant --format 'ID={{.Id}} Created={{.Created}}'
+\end{code}
+Новый ID начинался с 4918601c56ed, то есть это другой контейнер. Повторный POST для первой заметки не выполнялся.
+
+\section{Артефакт персистентности}
+\begin{code}
+echo "========================================" && echo "Тест персистентности: $(date '+%d.%m.%Y %H:%M:%S')" && echo "$(whoami)@$(hostname)" && echo "========================================" && curl -fsS http://localhost:8037/notes | python3 -m json.tool --no-ensure-ascii
+\end{code}
+В 05:21:34 09.12.2026 список содержал прежнюю заметку «ЛР3: данные в БД», count=1. Логин и хост — kidwishes05@DESKTOP-FU6J4OH. Результат подтверждает сохранность при пересоздании приложения. На этом этапе сама БД ещё не пересоздавалась; её отдельная проверка приведена ниже.
+
+\reportscreenshot{screenshots/2.png}{Персистентность после пересоздания приложения}{fig:2}
+\chapter{BIND MOUNT КОНФИГУРАЦИИ}
+\section{Создание файла и подключение папки}
+\begin{code}
+mkdir -p config
+printf '%s\n' 'max_notes_per_user=100' 'enable_weather_api=true' 'maintenance_mode=false' 'owner=pantyukhov' > config/app.conf
+docker stop pantyukhov-assistant
+\end{code}
+\begin{code}
+docker run -d --name pantyukhov-assistant-config -p 8037:8037 -e APP_OWNER=pantyukhov -e APP_SECRET=secret37pantyukhov --add-host=host.docker.internal:host-gateway -e DATABASE_URL="postgresql://user_472337:pgpass_472337@host.docker.internal:5467/pantyukhov37" -v "$(pwd)/config:/app/config:ro" pantyukhov-assistant:v3
+\end{code}
+Папка config на хосте подключена к /app/config контейнера в режиме ro. Контейнер может читать подключённые файлы; изменение исходной папки выполняется на хосте. Это bind mount, то есть связь с конкретным каталогом, в отличие от управляемого Docker именованного тома PostgreSQL.
+
+\section{Чтение конфигурации из контейнера}
+\begin{code}
+docker exec -it pantyukhov-assistant-config sh
+cat /app/config/app.conf
+exit
+\end{code}
+\begin{code}
+max_notes_per_user=100
+enable_weather_api=true
+maintenance_mode=false
+owner=pantyukhov
+\end{code}
+Команда cat выполнена в дополнительной оболочке внутри контейнера. Выход из этой оболочки не останавливал главный процесс Uvicorn.
+
+\reportscreenshot{screenshots/3.png}{Чтение app.conf изнутри контейнера}{fig:3}
+\section{Изменение без пересборки}
+\begin{code}
+sed -i 's/^maintenance_mode=false$/maintenance_mode=true/' config/app.conf
+docker restart pantyukhov-assistant-config
+docker exec pantyukhov-assistant-config cat /app/config/app.conf
+\end{code}
+Внутри контейнера появился maintenance\_mode=true; owner остался pantyukhov. Новая сборка образа не выполнялась. Перезапуск сделан по микро-челленджу задания; для видимости содержимого обычного bind mount он сам по себе не обязателен. Приложение в этой реализации не читает app.conf для изменения поведения: проверены монтирование и обновление файла, а не работа режима обслуживания.
+
+\reportscreenshot{screenshots/4.png}{Изменение конфигурации без пересборки образа}{fig:4}
+\chapter{ПОЛЬЗОВАТЕЛЬСКАЯ СЕТЬ И ПЕРЕСОЗДАНИЕ POSTGRESQL}
+\section{Создание сети и проверка данных до замены БД}
+\begin{code}
+docker network create pantyukhov-backend
+docker network ls --filter "name=pantyukhov-backend"
+docker network inspect pantyukhov-backend --format 'Name={{.Name}} Driver={{.Driver}} Internal={{.Internal}}'
+docker inspect pantyukhov-postgres --format '{{range .Mounts}}{{println .Type .Name .Destination}}{{end}}'
+\end{code}
+Получена сеть bridge, Internal=false. Mounts показал volume pantyukhov-pgdata /var/lib/postgresql/data. Обычная пользовательская bridge-сеть не является полностью внутренней сетью без внешнего доступа.
+
+\reportscreenshot{screenshots/12.png}{Создание сети bridge с Internal=false}{fig:12}
+\begin{code}
+docker exec pantyukhov-postgres psql -U user_472337 -d pantyukhov37 -P pager=off -c "SELECT id, owner, text FROM notes ORDER BY id;"
+\end{code}
+До удаления БД SQL-запрос показал запись: id=1, owner=pantyukhov, text=«ЛР3: данные в БД». Это прямое подтверждение хранения в PostgreSQL, а не только ответ HTTP-обработчика.
+
+\reportscreenshot{screenshots/10.png}{Проверка подключённого тома и заметки SQL-запросом}{fig:10}
+\section{Пересоздание БД с тем же томом}
+\begin{code}
+docker stop pantyukhov-assistant-config pantyukhov-postgres
+docker rm pantyukhov-assistant-config pantyukhov-postgres pantyukhov-assistant
+\end{code}
+\begin{code}
+docker run -d --name pantyukhov-postgres --network pantyukhov-backend -e POSTGRES_USER=user_472337 -e POSTGRES_PASSWORD=pgpass_472337 -e POSTGRES_DB=pantyukhov37 -v pantyukhov-pgdata:/var/lib/postgresql/data postgres:15
+sleep 5
+docker exec pantyukhov-postgres pg_isready -U user_472337 -d pantyukhov37
+docker exec pantyukhov-postgres psql -U user_472337 -d pantyukhov37 -P pager=off -c "SELECT id, owner, text FROM notes ORDER BY id;"
+\end{code}
+Удалены контейнеры, а именованный том сохранён. Новый PostgreSQL подключён к pantyukhov-backend и прежнему тому, без публикации порта на хост. Новому контейнеру назначен другой ID, начинающийся с 6445284b49f1; старый начинался с 16e3007fd4c0. После запуска та же запись id=1 сохранилась. Так дополнительно подтверждена сохранность после замены контейнера самой БД.
+
+\reportscreenshot{screenshots/11.png}{Пересоздание PostgreSQL с тем же томом и сохранение записи}{fig:11}
+\section{Подключение приложения напрямую по Docker DNS}
+\begin{code}
+docker run -d --name pantyukhov-assistant --network pantyukhov-backend -p 8037:8037 -e APP_OWNER=pantyukhov -e APP_SECRET=secret37pantyukhov -e DATABASE_URL="postgresql://user_472337:pgpass_472337@pantyukhov-postgres:5432/pantyukhov37" -v "$(pwd)/config:/app/config:ro" pantyukhov-assistant:v3
+sleep 5
+curl -sS -w '\n' http://localhost:8037/health
+curl -sS -w '\n' http://localhost:8037/notes
+\end{code}
+DATABASE\_URL теперь содержит pantyukhov-postgres:5432 вместо host.docker.internal:5467. Имя контейнера разрешается встроенным DNS внутри общей пользовательской сети. Приложение снова вернуло database=connected и прежнюю заметку.
+
+\begin{code}
+curl -sS -w '\n' -X POST http://localhost:8037/notes -H "Content-Type: application/json" -d '{"text":"ЛР3: сеть работает!"}'
+curl -sS -w '\n' http://localhost:8037/notes
+\end{code}
+Новая запись получила note\_id=2, total=2. Итоговый список: «ЛР3: данные в БД» и «ЛР3: сеть работает!», count=2.
+
+\reportscreenshot{screenshots/5.png}{Создание второй заметки через пользовательскую сеть}{fig:5}
+\section{Проверка имени и связности временными контейнерами}
+\begin{code}
+docker run --rm alpine:3.18 ping -c 2 -W 2 pantyukhov-postgres
+docker run --rm --network pantyukhov-backend alpine:3.18 ping -c 2 -W 2 pantyukhov-postgres
+\end{code}
+В стандартной сети получено ping: bad address pantyukhov-postgres. В pantyukhov-backend имя разрешилось в 172.18.0.2; отправлено и получено два пакета, потери 0\%. Внешний тест показывает отсутствие разрешения этого имени в данном контексте. Внутренний показывает разрешение имени и ICMP-связность. Это не доказательство недоступности БД по любому возможному IP или полной изоляции от интернета; работа PostgreSQL по TCP подтверждается запросами приложения.
+
+\reportscreenshot{screenshots/6.png}{Неудачный ping вне сети и успешный внутри сети}{fig:6}
+\chapter{ФИНАЛЬНЫЙ АРТЕФАКТ И ПУБЛИКАЦИЯ}
+\section{Состав инфраструктуры}
+\begin{code}
+echo "========================================" && echo "ЛР3 завершена: $(date '+%d.%m.%Y %H:%M:%S')" && echo "Студент: $(whoami)@$(hostname)" && echo "========================================" && echo "" && echo "Контейнеры:" && docker ps --filter "name=pantyukhov-" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" && echo "" && echo "Volumes:" && docker volume ls --filter "name=pantyukhov-" && echo "" && echo "Сети:" && docker network ls --filter "name=pantyukhov-"
+\end{code}
+Артефакт выполнен 09.12.2026 в 05:35:38. В списке два контейнера: pantyukhov-assistant и pantyukhov-postgres, оба Up 5 minutes. У приложения опубликован 8037$\rightarrow$8037 для IPv4 и IPv6. У БД указан только 5432/tcp без пары адреса и порта хоста: публикация 5467 отсутствует. Также присутствуют том pantyukhov-pgdata и сеть pantyukhov-backend с драйвером bridge.
+
+\reportscreenshot{screenshots/7.png}{Финальный артефакт: контейнеры, том и сеть}{fig:7}
+\section{Коммит и отправка ветки}
+\begin{code}
+git add -- Dockerfile Dockerfile.optimized app/main.py requirements.txt config/app.conf
+git diff --cached --stat
+git diff --cached --check
+git commit -m "lab3: add PostgreSQL persistence and bind mount"
+git log -1 --oneline
+git push -u origin lab-3
+\end{code}
+Создан и отправлен коммит ba58bc1. В него включены пять файлов: оба Dockerfile, app/main.py, requirements.txt и config/app.conf. При проверке форматирования отмечалась пустая строка в конце main.py; подготовлена команда её нормализации. Скриншот push подтверждает обновление origin/lab-3 и настройку отслеживания ветки.
+
+Ссылка на коммит: \url{https://github.com/kidwishes05/course-cont-orch-app/commit/ba58bc1}.
+
+\reportscreenshot{screenshots/14.png}{Успешная отправка ветки lab-3 на GitHub}{fig:14}
+\chapter{ВЫВОДЫ}
+Приложение переведено с хранения заметок в памяти на PostgreSQL. Именованный том сохранил запись после пересоздания контейнеров приложения и самой БД. Bind mount обеспечил доступ к конфигурации и обновление её содержимого без пересборки. В пользовательской сети приложение подключается к БД по имени контейнера и внутреннему порту, а порт БД на хост не публикуется. Сравнение двух ping показало различие разрешения имени и связности в двух сетевых контекстах. Созданы все обязательные артефакты выполнения, рабочие изменения опубликованы в lab-3.
+
+\begin{thebibliography}{9}
+\bibitem{assignment} Методические материалы: 03-persistence.md, report-format.md, submission.md.
+\bibitem{docker} Docker Documentation: Volumes, Bind mounts, Bridge network driver. URL: \url{https://docs.docker.com/} (дата обращения: 09.12.2026).
+\bibitem{asyncpg} Asyncpg Documentation. URL: \url{https://magicstack.github.io/asyncpg/current/usage.html} (дата обращения: 09.12.2026).
+\end{thebibliography}
