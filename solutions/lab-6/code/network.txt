@@ -1,0 +1,6 @@
+Windows + VirtualBox, bridge to Intel Wi-Fi 6E AX211
+192.168.2.0/24, gateway 192.168.2.1
+pantyukhov-master 192.168.2.118, role=db, PostgreSQL/PVC
+pantyukhov-worker 192.168.2.119, role=app, Redis
+Application replicas on both nodes, NodePort 30037
+GitHub Actions -> ghcr.io/kidwishes05/course-cont-orch-app -> k3s

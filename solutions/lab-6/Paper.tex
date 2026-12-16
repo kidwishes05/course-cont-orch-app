@@ -1,0 +1,630 @@
+\reportelement{Введение}
+Цель работы — создать Kubernetes-кластер k3s из двух Linux-машин, настроить GitHub Actions для проверки и публикации образа в GHCR, развернуть четыре реплики приложения на обоих узлах, проверить общий кэш и БД, выполнить rolling update и откат, исследовать остановку и восстановление worker. Работа выполнена самостоятельно на двух виртуальных машинах одного компьютера.
+
+\begin{table}[H]
+\caption{Персональные параметры}
+\begin{tabularx}{\textwidth}{|p{0.33\textwidth}|X|}\hline
+Параметр & Значение\\\hline
+Обучающийся & Пантюхов Артём Алексеевич\\\hline
+ИСУ, группа & 472337, K3321\\\hline
+Персональный префикс & pantyukhov\\\hline
+NodePort & 30000 + 37 = 30037\\\hline
+Ключ приложения & secret37pantyukhov\\\hline
+База данных & pantyukhov37\\\hline
+Пользователь БД & user\_472337\\\hline
+Напарник & Работа выполнена одним студентом на двух ВМ\\\hline
+Namespace & pantyukhov-lab6\\\hline
+Репозиторий & kidwishes05/course-cont-orch-app, ветка lab-6\\\hline
+\end{tabularx}
+\end{table}
+Репозиторий: \url{https://github.com/kidwishes05/course-cont-orch-app/tree/lab-6}. Успешный запуск CI для обновления: \url{https://github.com/kidwishes05/course-cont-orch-app/actions/runs/49663975251}. Первый успешный запуск: \url{https://github.com/kidwishes05/course-cont-orch-app/actions/runs/49659230636}. Чувствительные значения node-token, kubeconfig и настоящий app-secret.yaml в комплект не включены.
+
+\chapter{ДВЕ ВИРТУАЛЬНЫЕ МАШИНЫ И СХЕМА СЕТИ}
+На Windows созданы две отдельные ВМ VirtualBox: pantyukhov-master и pantyukhov-worker. Каждой выделены 2 CPU, 4096 МБ RAM и виртуальный диск 30 ГБ. Установлена Ubuntu Server 24.04.5 LTS, пользователь artem, OpenSSH server. Сеть обоих узлов — Bridged через Intel(R) Wi-Fi 6E AX211 160MHz. Установочная надпись Guest OS Ubuntu 24.10 в профиле VirtualBox не определяла фактическую ОС: после установки система сообщила Ubuntu 24.04.5 LTS.
+
+\begin{table}[H]
+\caption{Схема адресации и роли}
+\begin{tabularx}{\textwidth}{|p{0.33\textwidth}|X|}\hline
+Параметр & Значение\\\hline
+Физический компьютер & Windows; VirtualBox и Ubuntu WSL для Git/gh\\\hline
+Сетевой адаптер ВМ & enp0s3, Bridged к физическому Wi-Fi\\\hline
+Сеть и шлюз & 192.168.2.0/24; шлюз 192.168.2.1\\\hline
+Узел master & pantyukhov-master, 192.168.2.118, role=db\\\hline
+Узел worker & pantyukhov-worker, 192.168.2.119, role=app\\\hline
+Внутрикластерные поды & 10.42.0.x на master, 10.42.1.x на worker\\\hline
+API k3s & 192.168.2.118:6443/TCP\\\hline
+Сеть подов & Flannel VXLAN через enp0s3\\\hline
+Доступ к приложению & 192.168.2.118:30037 и 192.168.2.119:30037\\\hline
+\end{tabularx}
+\end{table}
+\begin{figure}[H]
+\centering
+\fbox{\parbox{0.90\linewidth}{\centering Windows: VirtualBox и WSL\\Git push $\rightarrow$ GitHub Actions $\rightarrow$ GHCR}}
+\par\medskip
+Физический Wi-Fi, мост VirtualBox, сеть 192.168.2.0/24
+\par\medskip
+\begin{tabular}{cc}
+\fbox{\parbox{0.43\linewidth}{\centering pantyukhov-master\\192.168.2.118\\k3s server, role=db\\PostgreSQL и local-path PVC\\Поды приложения, NodePort 30037}}
+&
+\fbox{\parbox{0.43\linewidth}{\centering pantyukhov-worker\\192.168.2.119\\k3s agent, role=app\\Redis\\Поды приложения, NodePort 30037}}
+\end{tabular}
+\par\medskip
+Между узлами: API TCP 6443, сеть подов Flannel VXLAN UDP 8472.
+\caption{Схема двух виртуальных узлов и доставки образа}
+\end{figure}
+Адреса .118 и .119 выданы DHCP и подтверждены перед установкой k3s. Статическая адресация или резервирование DHCP отдельно не настраивались. При изменении адресов после перезапуска конфигурацию узлов и подключения потребуется проверить. Подключение ВМ через мост позволило им обмениваться трафиком в одной подсети; простая отдельная NAT-сеть для каждой ВМ не использовалась.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/17.png}
+\caption{Сетевой мост VirtualBox через физический Wi-Fi-адаптер}\label{fig:17}
+\end{figure}
+\begin{code}
+hostname
+ip -4 addr show enp0s3
+sudo systemctl is-active ssh
+ping -c 3 192.168.2.119
+\end{code}
+Последняя команда выполнялась на master. На worker проверен ping -c 3 192.168.2.118. В обоих направлениях отправлено и получено по три пакета, потери 0\%. SSH активен на обеих ВМ. С WSL выполнен вход ssh artem@192.168.2.118 и ssh artem@192.168.2.119; после входа команды исполнялись уже на соответствующей ВМ.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/1.png}
+\caption{Адреса обеих ВМ и ping в обе стороны без потерь}\label{fig:1}
+\end{figure}
+\chapter{УСТАНОВКА K3S И ПОДГОТОВКА УЗЛОВ}
+\begin{code}
+sudo ufw status
+swapon --show
+command -v curl
+sudo cp --update=none /etc/fstab /etc/fstab.before-k3s
+sudo swapoff -a
+sudo sed -i '/^[[:space:]]*\/swap.img[[:space:]]/s/^/# /' /etc/fstab
+swapon --show
+\end{code}
+Проверки проведены на обоих узлах. UFW был inactive, curl находился в /usr/bin/curl. Swap-файл /swap.img отключён, его запись в fstab закомментирована; исходный fstab сохранён, swap-файл не удалён. После установки k3s службы автоматически запускаются при загрузке ВМ.
+
+\section{Server на master}
+\begin{code}
+curl -fL --retry 3 https://get.k3s.io -o install-k3s.sh
+sudo env INSTALL_K3S_EXEC="server --node-name pantyukhov-master --node-ip 192.168.2.118 --tls-san 192.168.2.118 --flannel-iface enp0s3" sh install-k3s.sh
+sudo systemctl is-active k3s
+sudo k3s kubectl get nodes -o wide
+\end{code}
+Установлена версия v1.37.3+k3s1; k3s active, master Ready. Runtime на обоих узлах — containerd 2.3.7-k3s1, ядро Linux 6.8.0-155-generic, архитектура amd64. Интерфейс Flannel явно выбран enp0s3, IP сервера добавлен в SAN сертификата.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/18.png}
+\caption{Установка k3s server и Ready-состояние master}\label{fig:18}
+\end{figure}
+\section{Agent на worker}
+На master локально прочитан node-token. Он передан студентом в переменную worker через read без отображения символов. Само значение в отчёте не приводится. Для проверки ввода предложен способ сравнения SHA-256 сумм без раскрытия секрета; отдельный результат сравнения не зафиксирован. Успешное присоединение worker подтвердило пригодность переданного токена.
+
+\begin{code}
+curl -fL --retry 3 https://get.k3s.io -o install-k3s.sh
+read -rsp 'k3s token: ' K3S_TOKEN
+sudo env K3S_URL="https://192.168.2.118:6443" K3S_TOKEN="$K3S_TOKEN" INSTALL_K3S_VERSION="v1.37.3+k3s1" INSTALL_K3S_EXEC="agent --node-name pantyukhov-worker --node-ip 192.168.2.119 --flannel-iface enp0s3" sh install-k3s.sh
+unset K3S_TOKEN
+sudo systemctl is-active k3s-agent
+\end{code}
+
+\pagebreak
+
+\begin{code}
+sudo k3s kubectl wait --for=condition=Ready node/pantyukhov-worker --timeout=180s
+sudo k3s kubectl get nodes -o wide
+\end{code}
+Проверка kubectl выполнялась на master. Оба узла получили Ready с разными INTERNAL-IP, агент worker active. Роль control-plane показана только у master; у worker колонка ROLES имеет none, что не препятствует работе агентом.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/2.png}
+\caption{Два узла Ready после подключения worker}\label{fig:2}
+\end{figure}
+\begin{code}
+mkdir -p ~/.kube
+sudo install -m 600 -o "$(id -u)" -g "$(id -g)" /etc/rancher/k3s/k3s.yaml ~/.kube/pantyukhov-lab6.yaml
+export KUBECONFIG="$HOME/.kube/pantyukhov-lab6.yaml"
+kubectl label node pantyukhov-master role=db
+kubectl label node pantyukhov-worker role=app
+kubectl get nodes -o wide -L role
+\end{code}
+Отдельный kubeconfig на master позволяет использовать kubectl от artem без замены других конфигураций. Метка role=db нужна для nodeSelector PostgreSQL. Метка role=app на worker не используется как ограничение приложения: его реплики должны находиться на обоих узлах.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/3.png}
+\caption{Метки role=db и role=app, адреса и версии узлов}\label{fig:3}
+\end{figure}
+\chapter{GITHUB ACTIONS И ПУБЛИКАЦИЯ В GHCR}
+Репозиторий редактировался в Ubuntu WSL: \textasciitilde{}/course-cont-orch-app. Ветка lab-6 создана от lab-5. Файл ci.yml расположен в .github/workflows/ от корня форка. Существующий docs.yml сохранён. Авторизация gh выполнена ранее под kidwishes05; временные timeout/EOF CLI не означали, что опубликованный workflow прекратил работать.
+
+\section{Полный текст .github/workflows/ci.yml}
+\begin{code}
+name: ci
+
+on:
+  push:
+    branches: [main, lab-6]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/kidwishes05/course-cont-orch-app
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: solutions/assist-py
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+      - name: Syntax check
+        run: python -m compileall app
+
+  build-and-push:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,format=short
+            type=raw,value=latest
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ./solutions/assist-py
+          file: ./solutions/assist-py/Dockerfile.optimized
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+\end{code}
+Job test устанавливает зависимости и проверяет синтаксис Python через compileall; это не интеграционный тест с БД и Redis. Build-and-push запускается только после test, использует Dockerfile.optimized и публикует образ для linux/amd64 и linux/arm64. Встроенный GITHUB\_TOKEN получает packages:write только в job публикации. Metadata-action создаёт latest и sha-тег с префиксом sha-. Сам workflow не выполняет kubectl и не получает доступ к локальному кластеру: выкатка далее выполнялась вручную.
+
+\pagebreak
+
+\begin{code}
+git add -- .github/workflows/ci.yml
+git diff --cached --stat
+git diff --cached --check
+git commit -m "lab6: add CI workflow"
+git push -u origin lab-6
+gh repo set-default kidwishes05/course-cont-orch-app
+gh run list --workflow ci.yml --branch lab-6 --limit 3
+\end{code}
+Первый коммит bcedafa запустил CI 49659230636; оба задания успешно завершились. Позже коммит 73c123f с манифестами и новым приветствием запустил CI 49663975251. На скриншоте второго запуска статус Success, test — 13 секунд, build-and-push — 2 минуты 18 секунд, общая длительность 2 минуты 36 секунд.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/4.png}
+\caption{Успешные test и build-and-push для коммита 73c123f}\label{fig:4}
+\end{figure}
+\section{Публичность и проверка доступа}
+Пакет course-cont-orch-app в GHCR переведён пользователем в Public. Первоначальная попытка docker pull из WSL завершилась EOF; curl затем показал Resolving timed out, а runtime master — lookup ghcr.io: Try again. Это сетевые/DNS-ошибки, а не подтверждённая ошибка авторизации.
+
+\pagebreak
+
+\begin{code}
+curl -I --connect-timeout 10 --max-time 25 https://ghcr.io/v2/
+resolvectl status enp0s3
+resolvectl query ghcr.io
+ip route
+sudo k3s crictl pull ghcr.io/kidwishes05/course-cont-orch-app:sha-bcedafa
+\end{code}
+Повторная DNS-проверка на обоих узлах разрешила ghcr.io в 140.82.121.34; DNS-конфигурацию вручную не меняли. Повторный crictl pull на master и worker завершился успешно без передачи логина или токена реестра. Получен одинаковый image ID sha256:23e760dab797969a682e1c3dc55f56380596be4e6d55c753c1175a4d74ae017c. Это идентификатор локального образа, его не подставляли вместо manifest digest в манифест. Сбой загрузки через Docker Desktop в WSL отдельно не был подтверждён как исправленный, но доступ обоих runtime k3s к публичному пакету проверен.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/20.png}
+\caption{Первоначальный сбой загрузки GHCR: ошибка разрешения DNS}\label{fig:20}
+\end{figure}
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/5.png}
+\caption{Анонимная загрузка GHCR-образа на оба узла k3s}\label{fig:5}
+\end{figure}
+\chapter{РАЗВЁРТЫВАНИЕ ПРИЛОЖЕНИЯ НА ДВУХ УЗЛАХ}
+В манифестах ЛР5 namespace изменён на pantyukhov-lab6. App использует ghcr.io/kidwishes05/course-cont-orch-app:sha-bcedafa, replicas=4 и topologySpreadConstraints по kubernetes.io/hostname с maxSkew=1, DoNotSchedule. Метка ограничения совпадает с app=pantyukhov-assistant. У приложения нет nodeSelector. PostgreSQL закреплён nodeSelector role=db за master. NodePort сохранён 30037; внутренний порт приложения — 8037.
+
+Файлы из рабочей копии WSL переданы на master через scp. Каталог проекта на master создан для размещения манифестов; отдельное клонирование Git-репозитория на ВМ не выполнялось. Настоящий app-secret.yaml передан по SSH и применён локально, в Git не включён. Пример Secret с заглушками не применялся.
+
+\begin{code}
+scp solutions/assist-py/k8s/*.yaml artem@192.168.2.118:~/course-cont-orch-app/solutions/assist-py/k8s/
+\end{code}
+\begin{code}
+export KUBECONFIG="$HOME/.kube/pantyukhov-lab6.yaml"
+cd ~/course-cont-orch-app/solutions/assist-py
+kubectl apply -f k8s/namespace.yaml
+kubectl config set-context --current --namespace=pantyukhov-lab6
+kubectl apply -f k8s/app-configmap.yaml -f k8s/app-secret.yaml
+kubectl apply -f k8s/postgres-pvc.yaml -f k8s/postgres-deployment.yaml -f k8s/postgres-service.yaml
+kubectl apply -f k8s/redis-deployment.yaml -f k8s/redis-service.yaml
+kubectl rollout status deployment/pantyukhov-postgres --timeout=180s
+kubectl rollout status deployment/pantyukhov-redis --timeout=180s
+kubectl get pods -o wide
+kubectl get pvc
+\end{code}
+PostgreSQL и Redis получили 1/1 Running. БД запущена на master, Redis — на worker. PVC pantyukhov-pgdata — Bound, 1Gi, RWO, StorageClass local-path. Это новое хранилище кластера k3s, отличное от PVC minikube и Docker-тома прошлых работ. Заметки автоматически между этими средами не переносились.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/6.png}
+\caption{PostgreSQL на master, Redis на worker, PVC local-path Bound}\label{fig:6}
+\end{figure}
+\begin{code}
+kubectl apply -f k8s/app-deployment.yaml -f k8s/app-service.yaml
+kubectl rollout status deployment/pantyukhov-assistant --timeout=180s
+kubectl get pods -l app=pantyukhov-assistant -o wide
+kubectl get service pantyukhov-assistant
+\end{code}
+Первоначально запущены четыре готовые реплики: две на master и две на worker. Service приложения получил ClusterIP 10.43.133.162 и публикацию 8037:30037/TCP. Имя Deployment pantyukhov-assistant сохранено из предыдущей работы; имя app в примерах задания адаптировано к реально существующему ресурсу.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/7.png}
+\caption{Первый запуск четырёх реплик: по две на каждом узле}\label{fig:7}
+\end{figure}
+
+\pagebreak
+
+\section{Доступ с обеих машин, балансировка, кэш и БД}
+\begin{code}
+curl -fsS --connect-timeout 5 --max-time 20 -w '\n' http://192.168.2.118:30037/
+curl -fsS --connect-timeout 5 --max-time 20 -w '\n' http://192.168.2.119:30037/
+curl -fsS --connect-timeout 5 --max-time 20 -w '\n' http://192.168.2.118:30037/health
+\end{code}
+Первые две команды выполнены с master и повторены с worker. Оба NodePort-адреса отвечают. В /health видны owner=pantyukhov, database=connected, redis=true. Значение hostname соответствует одному из подов приложения. Доступ через worker возможен и к реплике на master: NodePort не ограничен локальными подами узла при используемых настройках сервиса.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/8.png}
+\caption{Доступ через NodePort обоих узлов и успешный health}\label{fig:8}
+\end{figure}
+\begin{code}
+for i in $(seq 1 10); do
+  curl -fsS --connect-timeout 5 --max-time 20 http://192.168.2.119:30037/ | python3 -c 'import sys,json; print(json.load(sys.stdin)["hostname"])'
+done
+\end{code}
+В десяти ответах встречаются все четыре hostname исходного ReplicaSet 66679f557f: суффиксы 9mhbq, v4tkc, nfnnq и bncdl. Наблюдается распределение запросов, но равномерность нагрузки и производительность этим коротким тестом не измеряются.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/9.png}
+\caption{Десять запросов возвращают hostname разных подов}\label{fig:9}
+\end{figure}
+\begin{code}
+curl -sS --max-time 30 -w '\n' http://192.168.2.118:30037/weather/Moscow
+curl -sS --max-time 30 -w '\n' http://192.168.2.119:30037/weather/Moscow
+curl -sS --max-time 20 -w '\n' -X POST http://192.168.2.118:30037/notes -H "Content-Type: application/json" -d '{"text":"ЛР6: кластер из двух узлов"}'
+curl -sS --max-time 20 -w '\n' http://192.168.2.119:30037/notes
+\end{code}
+Первый запрос Moscow вернул source=api, второй через другой узел — source=cache. POST через master сохранил note\_id=1 и total=1. GET через worker вернул «ЛР6: кластер из двух узлов». Все реплики используют общие Redis и PostgreSQL по Service-именам.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/10.png}
+\caption{Общий Redis-кэш api $\rightarrow$ cache и заметка через разные узлы}\label{fig:10}
+\end{figure}
+\chapter{ОБНОВЛЕНИЕ ЧЕРЕЗ CI И ROLLING UPDATE}
+В WSL сохранена резервная версия main.py, затем в корневом ответе заменено приветствие на «Привет, pantyukhov! ЛР6: обновление через CI/CD.». Синтаксис проверен ast.parse. Коммит 73c123f включает main.py и десять обновлённых YAML-файлов: 11 файлов, 22 добавления и 13 удалений. Настоящий Secret исключён правилом .gitignore.
+
+\begin{code}
+git add -- solutions/assist-py/app/main.py solutions/assist-py/k8s
+git diff --cached --stat
+git diff --cached --check
+git check-ignore -v solutions/assist-py/k8s/app-secret.yaml
+git commit -m "lab6: configure two-node deployment and update greeting"
+git push origin lab-6
+gh run list --workflow ci.yml --branch lab-6 --limit 3
+\end{code}
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/19.png}
+\caption{Коммит 73c123f отправлен, новый CI запущен}\label{fig:19}
+\end{figure}
+После успешного CI 49663975251 на master вручную изменён образ контейнера app. Новая версия публикуется по sha-73c123f; публикация CI автоматическая, развёртывание выполняется оператором. Это простой CD в форме ручной выкатки проверенного артефакта, а не автоматическое соединение GitHub runner с локальным кластером.
+
+\begin{code}
+kubectl set image deployment/pantyukhov-assistant app=ghcr.io/kidwishes05/course-cont-orch-app:sha-73c123f
+kubectl rollout status deployment/pantyukhov-assistant --timeout=300s
+kubectl get deployment pantyukhov-assistant -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+kubectl get pods -l app=pantyukhov-assistant -o wide
+curl -fsS --max-time 20 -w '\n' http://192.168.2.118:30037/
+kubectl rollout history deployment/pantyukhov-assistant
+\end{code}
+Rollout успешно завершён, в Deployment указан sha-73c123f. Ответ API содержит новое приветствие, четыре пода нового ReplicaSet 588ffdc86b готовы. На снимке после обновления распределение 1 под на master и 3 на worker; оба узла используются. Topology spread действует при размещении новых подов и не выполняет постоянную перебалансировку существующих подов после удаления старых реплик. В истории появились ревизии 1 и 2; CHANGE-CAUSE none означает отсутствие отдельно заданного описания причины.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/11.png}
+\caption{Rolling update завершён: sha-73c123f и новое приветствие}\label{fig:11}
+\end{figure}
+
+\pagebreak
+
+\section{Откат}
+\begin{code}
+kubectl rollout undo deployment/pantyukhov-assistant --to-revision=1
+kubectl rollout status deployment/pantyukhov-assistant --timeout=300s
+kubectl get deployment pantyukhov-assistant -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+curl -fsS --max-time 20 -w '\n' http://192.168.2.118:30037/
+kubectl get pods -l app=pantyukhov-assistant -o wide
+\end{code}
+Во время отката временно наблюдались пять подов двух ReplicaSet и новые 0/1; после ожидания осталось четыре готовых пода старого шаблона. Образ вернулся к sha-bcedafa, API снова отвечает прежним приветствием без фразы об обновлении. Rollout undo меняет шаблон Deployment, но не отменяет Git-коммит 73c123f и не откатывает содержимое БД.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/12.png}
+\caption{Откат: sha-bcedafa и прежнее приветствие}\label{fig:12}
+\end{figure}
+\chapter{ОСТАНОВКА WORKER И ВОССТАНОВЛЕНИЕ}
+\begin{code}
+sudo systemctl stop k3s-agent
+sudo systemctl is-active k3s-agent
+\end{code}
+Команды выполнены на worker, получено inactive. Через 1–2 минуты на master снято состояние узлов и подов.
+
+\begin{code}
+date '+%d.%m.%Y %H:%M:%S'
+kubectl get nodes -o wide
+kubectl get pods -o wide
+\end{code}
+На снимке 15.12.2026 22:50:14 по часам ВМ: master Ready, worker NotReady. Поды ещё показывались на прежних узлах как Running и 1/1; их актуальная доступность в период отказа отдельными запросами не измерялась. Перенос реплик в этом окне наблюдения не зафиксирован. Остановка k3s-agent не эквивалентна выключению ВМ: уже работающие контейнеры могут продолжать существовать, а сведения API могут запаздывать. На worker также расположен единственный Redis, поэтому полную отказоустойчивость зависимостей заявлять нельзя.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/13.png}
+\caption{Остановка k3s-agent: worker NotReady, master Ready}\label{fig:13}
+\end{figure}
+\begin{code}
+sudo systemctl start k3s-agent
+sudo systemctl is-active k3s-agent
+\end{code}
+\begin{code}
+kubectl wait --for=condition=Ready node/pantyukhov-worker --timeout=180s
+kubectl get nodes -o wide
+kubectl get pods -o wide
+curl -fsS --max-time 20 -w '\n' http://192.168.2.118:30037/health
+\end{code}
+Агент восстановлен на worker. На master подтверждены оба Ready, все поды 1/1 Running и успешный health с database=connected, redis=true. Массовое пересоздание контейнеров не наблюдалось: в финальном списке их счётчики RESTARTS равны нулю.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/14.png}
+\caption{Восстановление worker: оба Ready и успешный health}\label{fig:14}
+\end{figure}
+\chapter{ИТОГОВОЕ СОСТОЯНИЕ}
+\begin{code}
+echo "ЛР6 завершена: $(date '+%d.%m.%Y %H:%M:%S')"
+echo "Студент: $(whoami)@$(hostname)"
+kubectl get nodes -o wide
+kubectl get pods -o wide
+kubectl get svc
+kubectl get deployment pantyukhov-assistant -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+\end{code}
+Финальный артефакт подписан 15.12.2026 22:52:30 по часам ВМ, пользователь artem@pantyukhov-master. Во время настройки Ubuntu показывала время UTC; календарная дата в клиенте могла уже быть 16 декабря по MSK. В отчёте сохранены исходные подписи скриншотов. Оба узла Ready. Четыре реплики приложения находятся на обоих узлах (1 на master, 3 на worker после отката), PostgreSQL на master, Redis на worker. Сервисы: приложение NodePort 8037:30037/TCP, БД ClusterIP 5432, Redis ClusterIP 6379. Образ sha-bcedafa соответствует намеренно выполненному откату.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/15.png}
+\caption{Финальный артефакт: узлы, поды, сервисы, время и SHA-тег}\label{fig:15}
+\end{figure}
+\begin{code}
+cd ~/course-cont-orch-app
+git status --short --branch
+git log -2 --oneline
+\end{code}
+Проверка выполнена в WSL. HEAD и origin/lab-6 указывают на 73c123f; предыдущий коммит — bcedafa. Неотслеживаемыми остались solutions/assist-py/README.md и solutions/reports/. Манифест в Git сохраняет sha-bcedafa и соответствует образу Deployment после отката, хотя исходный main.py в последнем коммите содержит новое приветствие. Это не ошибка теста отката, а различие версии исходника и закреплённого артефакта. Бонусное обновление тега образа в манифесте отдельным коммитом не выполнялось.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.78\textheight,keepaspectratio]{screenshots/16.png}
+\caption{Ветка lab-6 синхронизирована, оба коммита опубликованы}\label{fig:16}
+\end{figure}
+\chapter{ОТВЕТЫ НА ВОПРОСЫ}
+\section{Почему local-path требует привязки PostgreSQL к узлу?}
+Local-path хранит файлы на локальном диске конкретного узла. PVC связывается с PV, имеющим ограничение размещения; эти данные не копируются автоматически на worker. NodeSelector role=db согласует запуск PostgreSQL с выбранным master. Перенос на другой узел требует переноса данных или другого хранилища. Одна реплика PostgreSQL и Recreate не являются механизмом репликации БД.
+
+\section{Почему SHA-тег или digest предпочтительнее latest?}
+Latest может указывать на другую сборку после следующей публикации и не позволяет по одному манифесту понять, какой коммит запускался. SHA-тег связывает образ с коммитом и позволяет явно выбрать предыдущую версию для отката. Сам тег теоретически можно перезаписать; фиксация по manifest digest точнее идентифицирует содержимое. В работе использованы sha-bcedafa и sha-73c123f, а не latest для развёртывания.
+
+\section{Что произошло при остановке worker?}
+Kubelet перестал сообщать нормальное состояние узла, и worker стал NotReady; master сохранил Ready. На коротком интервале наблюдения прежние поды ещё числились Running на worker, переноса не показано. После старта k3s-agent worker вернулся Ready, health подтвердил БД и Redis. Из этого опыта нельзя вывести гарантию непрерывной доступности или автоматический перенос local-path-данных.
+
+\chapter{МАНИФЕСТЫ ИТОГОВОЙ КОНФИГУРАЦИИ}
+Ниже приведены ключевые манифесты ЛР6; полный комплект десяти YAML-файлов включён в архив. Настоящий Secret не приводится. Параметры приложения, внутренние порты, пробы и limits сохранены из ЛР5; namespace, образ, реплики и правила размещения адаптированы к k3s.
+
+\section{app-configmap.yaml}
+\begin{code}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pantyukhov-config
+  namespace: pantyukhov-lab6
+data:
+  APP_OWNER: "pantyukhov"
+  PORT: "8037"
+  POSTGRES_USER: "user_472337"
+  POSTGRES_DB: "pantyukhov37"
+  REDIS_URL: "redis://pantyukhov-redis:6379/0"
+  CACHE_TTL: "120"
+\end{code}
+
+\pagebreak
+
+\section{app-deployment.yaml}
+\begin{code}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pantyukhov-assistant
+  namespace: pantyukhov-lab6
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: pantyukhov-assistant
+  template:
+    metadata:
+      labels:
+        app: pantyukhov-assistant
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: pantyukhov-assistant
+      containers:
+        - name: app
+          image: ghcr.io/kidwishes05/course-cont-orch-app:sha-bcedafa
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8037
+          envFrom:
+            - configMapRef:
+                name: pantyukhov-config
+            - secretRef:
+                name: pantyukhov-secret
+          env:
+            - name: DATABASE_URL
+              value: "postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@pantyukhov-postgres:5432/$(POSTGRES_DB)"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+\end{code}
+\section{postgres-deployment.yaml}
+\begin{code}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pantyukhov-postgres
+  namespace: pantyukhov-lab6
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: pantyukhov-postgres
+  template:
+    metadata:
+      labels:
+        app: pantyukhov-postgres
+    spec:
+      nodeSelector:
+        role: db
+      containers:
+        - name: postgres
+          image: postgres:15
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                configMapKeyRef:
+                  name: pantyukhov-config
+                  key: POSTGRES_USER
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: pantyukhov-config
+                  key: POSTGRES_DB
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: pantyukhov-secret
+                  key: POSTGRES_PASSWORD
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: pgdata
+          persistentVolumeClaim:
+            claimName: pantyukhov-pgdata
+\end{code}
+\section{app-service.yaml}
+\begin{code}
+apiVersion: v1
+kind: Service
+metadata:
+  name: pantyukhov-assistant
+  namespace: pantyukhov-lab6
+spec:
+  type: NodePort
+  selector:
+    app: pantyukhov-assistant
+  ports:
+    - name: http
+      port: 8037
+      targetPort: http
+      nodePort: 30037
+\end{code}
+\section{app-secret.example.yaml}
+\begin{code}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pantyukhov-secret
+  namespace: pantyukhov-lab6
+type: Opaque
+stringData:
+  APP_SECRET: "replace_with_your_secret"
+  POSTGRES_PASSWORD: "replace_with_your_password"
+\end{code}
+\chapter{ВЫВОДЫ}
+Создан двухузловой кластер k3s на двух ВМ с сетевым мостом. GitHub Actions автоматически проверяет синтаксис и публикует многоархитектурный образ в публичный GHCR. Четыре реплики используют общий кэш Redis и PostgreSQL, доступ к NodePort проверен через оба узла. Успешно продемонстрированы новая версия, rolling update, откат, переход worker в NotReady и последующее восстановление. Код опубликован в lab-6.

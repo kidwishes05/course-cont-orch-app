@@ -1,0 +1,342 @@
+hostname
+ip -4 addr show enp0s3
+sudo systemctl is-active ssh
+ping -c 3 192.168.2.119
+
+sudo ufw status
+swapon --show
+command -v curl
+sudo cp --update=none /etc/fstab /etc/fstab.before-k3s
+sudo swapoff -a
+sudo sed -i '/^[[:space:]]*\/swap.img[[:space:]]/s/^/# /' /etc/fstab
+swapon --show
+
+curl -fL --retry 3 https://get.k3s.io -o install-k3s.sh
+sudo env INSTALL_K3S_EXEC="server --node-name pantyukhov-master --node-ip 192.168.2.118 --tls-san 192.168.2.118 --flannel-iface enp0s3" sh install-k3s.sh
+sudo systemctl is-active k3s
+sudo k3s kubectl get nodes -o wide
+
+curl -fL --retry 3 https://get.k3s.io -o install-k3s.sh
+read -rsp 'Вставь токен master и нажми Enter: ' K3S_TOKEN
+sudo env K3S_URL="https://192.168.2.118:6443" K3S_TOKEN="$K3S_TOKEN" INSTALL_K3S_VERSION="v1.37.3+k3s1" INSTALL_K3S_EXEC="agent --node-name pantyukhov-worker --node-ip 192.168.2.119 --flannel-iface enp0s3" sh install-k3s.sh
+unset K3S_TOKEN
+sudo systemctl is-active k3s-agent
+
+sudo k3s kubectl wait --for=condition=Ready node/pantyukhov-worker --timeout=180s
+sudo k3s kubectl get nodes -o wide
+
+mkdir -p ~/.kube
+sudo install -m 600 -o "$(id -u)" -g "$(id -g)" /etc/rancher/k3s/k3s.yaml ~/.kube/pantyukhov-lab6.yaml
+export KUBECONFIG="$HOME/.kube/pantyukhov-lab6.yaml"
+kubectl label node pantyukhov-master role=db
+kubectl label node pantyukhov-worker role=app
+kubectl get nodes -o wide -L role
+
+name: ci
+
+on:
+  push:
+    branches: [main, lab-6]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/kidwishes05/course-cont-orch-app
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: solutions/assist-py
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+      - name: Syntax check
+        run: python -m compileall app
+
+  build-and-push:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,format=short
+            type=raw,value=latest
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ./solutions/assist-py
+          file: ./solutions/assist-py/Dockerfile.optimized
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+git add -- .github/workflows/ci.yml
+git diff --cached --stat
+git diff --cached --check
+git commit -m "lab6: add CI workflow"
+git push -u origin lab-6
+gh repo set-default kidwishes05/course-cont-orch-app
+gh run list --workflow ci.yml --branch lab-6 --limit 3
+
+curl -I --connect-timeout 10 --max-time 25 https://ghcr.io/v2/
+resolvectl status enp0s3
+resolvectl query ghcr.io
+ip route
+sudo k3s crictl pull ghcr.io/kidwishes05/course-cont-orch-app:sha-bcedafa
+
+scp solutions/assist-py/k8s/*.yaml artem@192.168.2.118:~/course-cont-orch-app/solutions/assist-py/k8s/
+
+export KUBECONFIG="$HOME/.kube/pantyukhov-lab6.yaml"
+cd ~/course-cont-orch-app/solutions/assist-py
+kubectl apply -f k8s/namespace.yaml
+kubectl config set-context --current --namespace=pantyukhov-lab6
+kubectl apply -f k8s/app-configmap.yaml -f k8s/app-secret.yaml
+kubectl apply -f k8s/postgres-pvc.yaml -f k8s/postgres-deployment.yaml -f k8s/postgres-service.yaml
+kubectl apply -f k8s/redis-deployment.yaml -f k8s/redis-service.yaml
+kubectl rollout status deployment/pantyukhov-postgres --timeout=180s
+kubectl rollout status deployment/pantyukhov-redis --timeout=180s
+kubectl get pods -o wide
+kubectl get pvc
+
+kubectl apply -f k8s/app-deployment.yaml -f k8s/app-service.yaml
+kubectl rollout status deployment/pantyukhov-assistant --timeout=180s
+kubectl get pods -l app=pantyukhov-assistant -o wide
+kubectl get service pantyukhov-assistant
+
+curl -fsS --connect-timeout 5 --max-time 20 -w '\n' http://192.168.2.118:30037/
+curl -fsS --connect-timeout 5 --max-time 20 -w '\n' http://192.168.2.119:30037/
+curl -fsS --connect-timeout 5 --max-time 20 -w '\n' http://192.168.2.118:30037/health
+
+for i in $(seq 1 10); do
+  curl -fsS --connect-timeout 5 --max-time 20 http://192.168.2.119:30037/ | python3 -c 'import sys,json; print(json.load(sys.stdin)["hostname"])'
+done
+
+curl -sS --max-time 30 -w '\n' http://192.168.2.118:30037/weather/Moscow
+curl -sS --max-time 30 -w '\n' http://192.168.2.119:30037/weather/Moscow
+curl -sS --max-time 20 -w '\n' -X POST http://192.168.2.118:30037/notes -H "Content-Type: application/json" -d '{"text":"ЛР6: кластер из двух узлов"}'
+curl -sS --max-time 20 -w '\n' http://192.168.2.119:30037/notes
+
+git add -- solutions/assist-py/app/main.py solutions/assist-py/k8s
+git diff --cached --stat
+git diff --cached --check
+git check-ignore -v solutions/assist-py/k8s/app-secret.yaml
+git commit -m "lab6: configure two-node deployment and update greeting"
+git push origin lab-6
+gh run list --workflow ci.yml --branch lab-6 --limit 3
+
+kubectl set image deployment/pantyukhov-assistant app=ghcr.io/kidwishes05/course-cont-orch-app:sha-73c123f
+kubectl rollout status deployment/pantyukhov-assistant --timeout=300s
+kubectl get deployment pantyukhov-assistant -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+kubectl get pods -l app=pantyukhov-assistant -o wide
+curl -fsS --max-time 20 -w '\n' http://192.168.2.118:30037/
+kubectl rollout history deployment/pantyukhov-assistant
+
+kubectl rollout undo deployment/pantyukhov-assistant --to-revision=1
+kubectl rollout status deployment/pantyukhov-assistant --timeout=300s
+kubectl get deployment pantyukhov-assistant -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+curl -fsS --max-time 20 -w '\n' http://192.168.2.118:30037/
+kubectl get pods -l app=pantyukhov-assistant -o wide
+
+sudo systemctl stop k3s-agent
+sudo systemctl is-active k3s-agent
+
+date '+%d.%m.%Y %H:%M:%S'
+kubectl get nodes -o wide
+kubectl get pods -o wide
+
+sudo systemctl start k3s-agent
+sudo systemctl is-active k3s-agent
+
+kubectl wait --for=condition=Ready node/pantyukhov-worker --timeout=180s
+kubectl get nodes -o wide
+kubectl get pods -o wide
+curl -fsS --max-time 20 -w '\n' http://192.168.2.118:30037/health
+
+echo "ЛР6 завершена: $(date '+%d.%m.%Y %H:%M:%S')"
+echo "Студент: $(whoami)@$(hostname)"
+kubectl get nodes -o wide
+kubectl get pods -o wide
+kubectl get svc
+kubectl get deployment pantyukhov-assistant -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+
+cd ~/course-cont-orch-app
+git status --short --branch
+git log -2 --oneline
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pantyukhov-config
+  namespace: pantyukhov-lab6
+data:
+  APP_OWNER: "pantyukhov"
+  PORT: "8037"
+  POSTGRES_USER: "user_472337"
+  POSTGRES_DB: "pantyukhov37"
+  REDIS_URL: "redis://pantyukhov-redis:6379/0"
+  CACHE_TTL: "120"
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pantyukhov-assistant
+  namespace: pantyukhov-lab6
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: pantyukhov-assistant
+  template:
+    metadata:
+      labels:
+        app: pantyukhov-assistant
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: pantyukhov-assistant
+      containers:
+        - name: app
+          image: ghcr.io/kidwishes05/course-cont-orch-app:sha-bcedafa
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8037
+          envFrom:
+            - configMapRef:
+                name: pantyukhov-config
+            - secretRef:
+                name: pantyukhov-secret
+          env:
+            - name: DATABASE_URL
+              value: "postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@pantyukhov-postgres:5432/$(POSTGRES_DB)"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pantyukhov-postgres
+  namespace: pantyukhov-lab6
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: pantyukhov-postgres
+  template:
+    metadata:
+      labels:
+        app: pantyukhov-postgres
+    spec:
+      nodeSelector:
+        role: db
+      containers:
+        - name: postgres
+          image: postgres:15
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                configMapKeyRef:
+                  name: pantyukhov-config
+                  key: POSTGRES_USER
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: pantyukhov-config
+                  key: POSTGRES_DB
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: pantyukhov-secret
+                  key: POSTGRES_PASSWORD
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: pgdata
+          persistentVolumeClaim:
+            claimName: pantyukhov-pgdata
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: pantyukhov-assistant
+  namespace: pantyukhov-lab6
+spec:
+  type: NodePort
+  selector:
+    app: pantyukhov-assistant
+  ports:
+    - name: http
+      port: 8037
+      targetPort: http
+      nodePort: 30037
+
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pantyukhov-secret
+  namespace: pantyukhov-lab6
+type: Opaque
+stringData:
+  APP_SECRET: "replace_with_your_secret"
+  POSTGRES_PASSWORD: "replace_with_your_password"

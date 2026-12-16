@@ -1,0 +1,20 @@
+1.png — Адреса обеих ВМ и ping в обе стороны без потерь
+2.png — Два узла Ready после подключения worker
+3.png — Метки role=db и role=app, адреса и версии узлов
+4.png — Успешные test и build-and-push для коммита 73c123f
+5.png — Анонимная загрузка GHCR-образа на оба узла k3s
+6.png — PostgreSQL на master, Redis на worker, PVC local-path Bound
+7.png — Первый запуск четырёх реплик: по две на каждом узле
+8.png — Доступ через NodePort обоих узлов и успешный health
+9.png — Десять запросов возвращают hostname разных подов
+10.png — Общий Redis-кэш api → cache и заметка через разные узлы
+11.png — Rolling update завершён: sha-73c123f и новое приветствие
+12.png — Откат: sha-bcedafa и прежнее приветствие
+13.png — Остановка k3s-agent: worker NotReady, master Ready
+14.png — Восстановление worker: оба Ready и успешный health
+15.png — Финальный артефакт: узлы, поды, сервисы, время и SHA-тег
+16.png — Ветка lab-6 синхронизирована, оба коммита опубликованы
+17.png — Сетевой мост VirtualBox через физический Wi-Fi-адаптер
+18.png — Установка k3s server и Ready-состояние master
+19.png — Коммит 73c123f отправлен, новый CI запущен
+20.png — Первоначальный сбой загрузки GHCR: ошибка разрешения DNS
