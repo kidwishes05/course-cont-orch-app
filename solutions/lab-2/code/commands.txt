@@ -1,0 +1,59 @@
+git clone --branch lab-2 https://github.com/kidwishes05/course-cont-orch-app.git ~/course-cont-orch-app
+cd ~/course-cont-orch-app
+mkdir -p solutions
+git clone https://github.com/FilBTi/assist-py solutions/assist-py
+cd solutions/assist-py
+rm -rf -- ~/course-cont-orch-app/solutions/assist-py/.git
+git rev-parse --show-toplevel
+cat requirements.txt
+sed -n '1,240p' app/main.py
+
+docker build -t pantyukhov-assistant:v1 .
+
+docker stop pantyukhov-pg-fixed
+
+docker run -d --name pantyukhov-assistant-1 -p 5467:5467 -e APP_OWNER=pantyukhov -e APP_SECRET=secret37pantyukhov pantyukhov-assistant:v1
+
+curl -sS -w '\n' http://localhost:5467/
+curl -sS -w '\n' http://localhost:5467/me
+curl -sS -w '\n' -X POST http://localhost:5467/notes -H "Content-Type: application/json" -d '{"text":"ЛР2: сборка образа"}'
+curl -sS -w '\n' http://localhost:5467/notes
+curl -sS -w '\n' http://localhost:5467/secret/secret37pantyukhov
+
+docker build -t pantyukhov-assistant:v2 -f Dockerfile.optimized .
+
+docker images --filter "reference=pantyukhov-assistant:*"
+
+docker image inspect pantyukhov-assistant:v1 pantyukhov-assistant:v2 --format '{{index .RepoTags 0}}: {{.Size}} bytes'
+
+docker build -t pantyukhov-assistant:v3 .
+
+docker build -t pantyukhov-assistant:before-health -f Dockerfile.optimized .
+
+docker build -t pantyukhov-assistant:final -f Dockerfile.optimized .
+
+docker image inspect pantyukhov-assistant:before-health pantyukhov-assistant:final --format '{{index .RepoTags 0}}: {{.Size}} bytes'
+
+docker stop pantyukhov-assistant-1
+
+docker run -d --name pantyukhov-assistant-final -p 5467:5467 -e APP_OWNER=pantyukhov -e APP_SECRET=secret37pantyukhov pantyukhov-assistant:final
+
+sleep 35
+
+docker ps --filter "name=^/pantyukhov-assistant-final$" --format "table {{.Names}}\t{{.Status}}"
+
+docker tag pantyukhov-assistant:final pantyukhov-assistant:1.0.0
+
+docker tag pantyukhov-assistant:final pantyukhov-assistant:$(date +%Y%m%d)
+
+echo "========================================" && echo "Сборка завершена: $(date '+%d.%m.%Y %H:%M:%S')" && echo "Студент: $(whoami)@$(hostname)" && echo "Образ: pantyukhov-assistant" && echo "========================================" && docker images --filter "reference=pantyukhov-assistant:*" --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}"
+
+git add -- Dockerfile Dockerfile.optimized .dockerignore .gitignore
+
+git commit -m "lab2: add Dockerfiles, dockerignore and gitignore"
+
+gh auth login --hostname github.com --git-protocol https --web
+
+gh auth setup-git
+
+git push origin lab-2

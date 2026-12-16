@@ -1,0 +1,401 @@
+\reportelement{Введение}
+Цель работы — собрать Docker-образ приложения FastAPI, уменьшить его
+размер, ограничить контекст сборки, добавить проверку здоровья и присвоить
+образу версионные теги. Работа выполнена 9 декабря 2026 года в Ubuntu
+под WSL2 на Windows 11 Home. Использованы Docker Desktop, Docker Engine
+29.10.1, Git 2.53.0 и GitHub CLI 2.46.0.
+
+\begin{table}[H]
+\caption{Персональные параметры}
+\begin{tabularx}{\textwidth}{|p{0.42\textwidth}|X|}\hline
+Параметр & Значение\\\hline
+ФИО & Пантюхов Артём Алексеевич\\\hline
+Номер ИСУ & 472337\\\hline
+Группа & K3321\\\hline
+Персональный порт & $5430+37=5467$\\\hline
+Персональный префикс & \texttt{pantyukhov}\\\hline
+Учебный секрет по формуле & \texttt{secret37pantyukhov}\\\hline
+Пользователь Ubuntu & \texttt{kidwishes05}\\\hline
+Хост & \texttt{DESKTOP-FU6J4OH}\\\hline
+\end{tabularx}
+\end{table}
+
+Рабочая ветка форка:
+\url{https://github.com/kidwishes05/course-cont-orch-app/tree/lab-2}.
+Приложение получено из \url{https://github.com/FilBTi/assist-py}.
+Понятия Dockerfile, контекста и многоэтапной сборки используются
+в соответствии с документацией Docker~\cite{docker}.
+
+\chapter{ПЕРВЫЙ РАБОЧИЙ ОБРАЗ}
+\section{Подготовка проекта}
+Ветка \texttt{lab-2} создана на GitHub перед клонированием форка.
+Рабочим каталогом приложения стал
+\texttt{solutions/assist-py/}. Выполнены команды:
+\begin{code}
+git clone --branch lab-2 https://github.com/kidwishes05/course-cont-orch-app.git ~/course-cont-orch-app
+cd ~/course-cont-orch-app
+mkdir -p solutions
+git clone https://github.com/FilBTi/assist-py solutions/assist-py
+cd solutions/assist-py
+rm -rf -- ~/course-cont-orch-app/solutions/assist-py/.git
+git rev-parse --show-toplevel
+cat requirements.txt
+sed -n '1,240p' app/main.py
+\end{code}
+Удалена только вложенная история исходного приложения. Проверка
+\texttt{git rev-parse} показала корень внешнего репозитория
+\texttt{/home/kidwishes05/course-cont-orch-app}. Зависимости приложения:
+\begin{code}
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+httpx==0.27.2
+\end{code}
+В модуле \texttt{app.main} определён объект FastAPI \texttt{app}.
+Настройки персонализации читаются из \texttt{APP\_OWNER} и
+\texttt{APP\_SECRET}; маршрут \texttt{/health} возвращает состояние
+приложения. Заметки хранятся в памяти процесса.
+
+\section{Базовый Dockerfile}
+Создан файл \texttt{Dockerfile}:
+\begin{code}
+FROM python:3.11-slim
+LABEL maintainer="pantyukhov@lab.local"
+LABEL version="1.0"
+WORKDIR /app
+ENV PORT=5467
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+COPY . .
+EXPOSE ${PORT}
+CMD exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT}
+\end{code}
+\texttt{FROM} выбирает Python 3.11 в варианте slim. Метки задают
+мейнтейнера и версию; \texttt{WORKDIR} устанавливает рабочую папку.
+Зависимости копируются до исходников, чтобы изменение кода не требовало
+повторной установки пакетов. \texttt{ENV PORT} задаёт персональный порт.
+\texttt{EXPOSE} описывает порт, а публикация выполняется отдельно через
+\texttt{-p}. Shell-форма CMD подставляет переменную порта; \texttt{exec}
+заменяет оболочку процессом Uvicorn. Пояснения приведены в тексте,
+а файлы Dockerfile сохранены без строк-комментариев.
+
+\section{Сборка и запуск v1}
+\begin{code}
+docker build -t pantyukhov-assistant:v1 .
+docker images pantyukhov-assistant:v1
+docker ps --filter "publish=5467" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+docker stop pantyukhov-pg-fixed
+docker run -d --name pantyukhov-assistant-1 -p 5467:5467 -e APP_OWNER=pantyukhov -e APP_SECRET=secret37pantyukhov pantyukhov-assistant:v1
+\end{code}
+Порт 5467 первоначально занимал контейнер PostgreSQL из ЛР1,
+поэтому он был остановлен без удаления. Первый контейнер приложения
+запустился со статусом \texttt{Up 3 seconds}; публикация —
+\texttt{0.0.0.0:5467->5467/tcp} и \texttt{[::]:5467->5467/tcp}.
+Размер v1: DISK USAGE 286MB, CONTENT SIZE 74.7MB.
+
+При сборке появилось предупреждение JSONArgsRecommended о shell-форме
+CMD. Сборка завершилась успешно; shell-форма оставлена для подстановки
+порта, а exec передаёт роль главного процесса Uvicorn.
+
+\pagebreak
+
+\section{Проверка HTTP-маршрутов}
+Выполнены все пять запросов, перечисленных в задании:
+\begin{code}
+curl -sS -w '\n' http://localhost:5467/
+curl -sS -w '\n' http://localhost:5467/me
+curl -sS -w '\n' -X POST http://localhost:5467/notes -H "Content-Type: application/json" -d '{"text":"ЛР2: сборка образа"}'
+curl -sS -w '\n' http://localhost:5467/notes
+curl -sS -w '\n' http://localhost:5467/secret/secret37pantyukhov
+\end{code}
+Ключевые полученные ответы:
+\begin{code}
+/me:
+{"owner":"pantyukhov","secret_prefix":"secret"}
+
+POST /notes:
+{"status":"saved","note_id":0,"total":1}
+
+GET /notes:
+{"notes":["ЛР2: сборка образа"],"count":1}
+
+/secret/secret37pantyukhov:
+{"flag":"LAB2_SUCCESS_PANTYUKHOV","message":"The secret key is correct!"}
+\end{code}
+Главная страница вернула приветствие владельцу pantyukhov,
+название сервиса personal-assistant, версию 1.0 и список маршрутов.
+Результаты подтверждают персонализацию, создание и чтение заметки,
+а также передачу правильного учебного ключа. Параметры curl
+\texttt{-sS} убирают индикатор загрузки, сохраняя ошибки;
+\texttt{-w} добавляет перевод строки после ответа.
+\reportscreenshot{screenshots/1.png}{Пять HTTP-запросов: персонализация, заметки и флаг}{fig:1}
+\chapter{ОПТИМИЗАЦИЯ ОБРАЗА}
+\section{Многоэтапная сборка без кеша pip}
+Создан \texttt{Dockerfile.optimized}. До добавления проверки здоровья
+он содержал две стадии: builder и среду выполнения. Полный исходный
+вариант сохранён в
+\texttt{code/Dockerfile.optimized.before-health}. Существенные строки:
+\begin{code}
+FROM python:3.11-slim AS builder
+WORKDIR /build
+COPY requirements.txt .
+RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+
+FROM python:3.11-slim
+COPY --from=builder /install /usr/local
+\end{code}
+Стадия builder устанавливает зависимости в отдельный префикс.
+Среда выполнения получает только результат установки из
+\texttt{/install}. Флаг \texttt{--no-cache-dir} не сохраняет кеш pip.
+Многоэтапность отделяет установку от среды выполнения; поскольку обе
+стадии используют одинаковый slim-образ и отдельный компилятор не
+устанавливался, сама по себе многоэтапность не гарантирует уменьшения.
+Фактический результат оценивается по измеренным размерам.
+
+\section{Сравнение v1 и v2}
+\begin{code}
+docker build -t pantyukhov-assistant:v2 -f Dockerfile.optimized .
+docker images --filter "reference=pantyukhov-assistant:*"
+docker image inspect pantyukhov-assistant:v1 pantyukhov-assistant:v2 --format '{{index .RepoTags 0}}: {{.Size}} bytes'
+\end{code}
+\begin{table}[H]
+\caption{Результаты сравнения v1 и v2}
+\begin{tabularx}{\textwidth}{|l|r|r|X|}\hline
+Тег & Размер, байт & DISK USAGE & CONTENT SIZE\\\hline
+v1 & 286\,098\,070 & 286MB & 74.7MB\\\hline
+v2 & 242\,440\,063 & 242MB & 58MB\\\hline
+\end{tabularx}
+\end{table}
+
+По полю Size команды inspect разница равна
+$286\,098\,070-242\,440\,063=43\,658\,007$ байт,
+то есть примерно 43,66 МБ (15,26\%). Здесь 1 МБ принят равным
+$10^6$ байт; разные столбцы вывода Docker между собой не смешиваются.
+\reportscreenshot{screenshots/2.png}{Сборка v2 и сравнение размеров v1 и v2}{fig:2}
+\section{Почему отдельное копирование requirements.txt ускоряет сборку}
+Установка зависимостей расположена до \texttt{COPY . .} и зависит от
+содержимого requirements.txt и предыдущих слоёв. Если меняется только
+бизнес-логика, слой установки можно повторно взять из кеша сборки.
+Это кеш слоёв Docker, отдельный от кеша pip: отключение кеша pip
+не запрещает Docker повторно использовать готовый слой RUN.
+
+\chapter{ОГРАНИЧЕНИЕ КОНТЕКСТА С .dockerignore}
+\section{Содержимое файла}
+Создан следующий \texttt{.dockerignore}:
+\begin{code}
+__pycache__/
+*.pyc
+*.pyo
+.git
+.gitignore
+.venv/
+venv/
+.env
+*.log
+Dockerfile*
+README.md
+\end{code}
+\reportscreenshot{screenshots/6.png}{Содержимое .dockerignore}{fig:6}
+Правила исключают перечисленные файлы из контекста, передаваемого
+сборщику, и из обычного копирования через COPY. Исходные файлы на хосте
+при этом сохраняются. Выбранный Dockerfile остаётся доступен сборщику,
+несмотря на правило \texttt{Dockerfile*}, но не копируется через
+\texttt{COPY . .} как обычный файл контекста.
+
+\section{Пересборка v3}
+\begin{code}
+docker build -t pantyukhov-assistant:v3 .
+docker images --filter "reference=pantyukhov-assistant:*"
+\end{code}
+По условию этапа v3 собран обычным Dockerfile, а не
+Dockerfile.optimized. Поэтому он служит сравнением с базовым v1.
+В выводе округлённые размеры v3 совпали с v1: 286MB и 74.7MB.
+В небольшом проекте исключаемые файлы занимают мало места. В журнале
+сборки установка зависимостей отмечена CACHED.
+\reportscreenshot{screenshots/8.png}{Сборка v3 с .dockerignore и использование кеша слоёв}{fig:8}
+\section{Какие файлы могли попасть в образ и чем опасна .git}
+Без правил при COPY могли попасть README, Dockerfile, локальные
+журналы, кеш Python, виртуальное окружение и файл настроек .env,
+если бы они присутствовали в контексте. В .git может храниться история
+с ранее сохранёнными ключами, конфигурацией и внутренними данными;
+удаление секрета только из текущей версии файла не удаляет его из истории.
+
+В нашей структуре вложенная .git исходного приложения удалена до сборки.
+История внешнего форка расположена выше solutions/assist-py и не входит
+в выбранный контекст. Поэтому нельзя утверждать, что в первых образах
+фактически находилась история внешнего репозитория.
+
+\chapter{HEALTHCHECK И ФИНАЛЬНАЯ СБОРКА}
+\section{Контрольный образ до установки curl}
+После добавления .dockerignore оптимизированный вариант повторно
+собран под отдельным тегом, чтобы сравнить один и тот же контекст:
+\begin{code}
+docker build -t pantyukhov-assistant:before-health -f Dockerfile.optimized .
+docker images pantyukhov-assistant:before-health
+docker image inspect pantyukhov-assistant:before-health --format '{{.Size}}'
+\end{code}
+Результат: 242\,425\,611 байт; округлённо 242MB и 58MB.
+
+\section{Полный финальный Dockerfile.optimized}
+Финальный файл содержит:
+\begin{code}
+FROM python:3.11-slim AS builder
+WORKDIR /build
+COPY requirements.txt .
+RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+
+FROM python:3.11-slim
+LABEL maintainer="pantyukhov@lab.local"
+LABEL version="1.0"
+WORKDIR /app
+ENV PORT=5467
+COPY --from=builder /install /usr/local
+COPY . .
+EXPOSE ${PORT}
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD curl -f http://localhost:${PORT}/health || exit 1
+CMD exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT}
+\end{code}
+Пояснения к добавленным инструкциям:
+\begin{enumerate}
+\item apt-get update получает списки пакетов, apt-get install ставит curl
+и его необходимые зависимости. Опция --no-install-recommends исключает
+необязательные рекомендованные пакеты. Удаление списков apt выполняется
+в той же инструкции RUN, поэтому они не сохраняются в её результате.
+\item HEALTHCHECK запускает команду внутри контейнера. localhost и PORT
+относятся к контейнеру; публикация порта хоста для этой проверки не нужна.
+\item Интервал — 30 секунд, тайм-аут одной проверки — 5 секунд,
+начальный период — 10 секунд, порог — три последовательные неудачи.
+В начальном периоде неудачи не учитываются обычным способом;
+успешная проверка может подтвердить готовность раньше его окончания.
+\item curl -f возвращает ошибку для неуспешных HTTP-ответов;
+оператор || exit 1 приводит неудачу к коду завершения 1.
+\end{enumerate}
+Проверка здоровья помечает контейнер healthy или unhealthy,
+но сама по себе не перезапускает его.
+
+\section{Сборка final и прирост размера}
+\begin{code}
+docker build -t pantyukhov-assistant:final -f Dockerfile.optimized .
+docker images --filter "reference=pantyukhov-assistant:*"
+docker image inspect pantyukhov-assistant:before-health pantyukhov-assistant:final --format '{{index .RepoTags 0}}: {{.Size}} bytes'
+\end{code}
+Финальный размер — 261\,036\,651 байт; округлённо DISK USAGE
+261MB и CONTENT SIZE 63MB. Прирост относительно before-health:
+$261\,036\,651-242\,425\,611=18\,611\,040$ байт,
+то есть примерно 18,61 МБ. Рост связан с curl и его зависимостями;
+инструкция HEALTHCHECK добавляет главным образом метаданные.
+\reportscreenshot{screenshots/5.png}{Прирост размера после установки curl и его зависимостей}{fig:5}
+\section{Как обойтись без curl}
+В базовом образе уже есть Python. Вместо отдельного пакета curl можно
+использовать HTTP-запрос средствами стандартной библиотеки urllib.request.
+При ошибке запроса процесс Python должен завершаться с ненулевым кодом.
+Такой вариант исключил бы установку curl и сопутствующих библиотек.
+В выполненной работе использован именно curl, как требуется в этапе 4.
+
+\pagebreak
+
+\section{Проверка статуса здоровья}
+\begin{code}
+docker stop pantyukhov-assistant-1
+docker run -d --name pantyukhov-assistant-final -p 5467:5467 -e APP_OWNER=pantyukhov -e APP_SECRET=secret37pantyukhov pantyukhov-assistant:final
+sleep 35
+docker ps --filter "name=^/pantyukhov-assistant-final$" --format "table {{.Names}}\t{{.Status}}"
+\end{code}
+Первый контейнер приложения остановлен, чтобы освободить порт.
+Ожидание увеличено до 35 секунд, чтобы дождаться выполнения проверки:
+10 секунд начального периода сами по себе не гарантируют появления
+готового результата к моменту команды ps. Фактически получено:
+\begin{code}
+NAMES                         STATUS
+pantyukhov-assistant-final     Up 54 seconds (healthy)
+\end{code}
+\reportscreenshot{screenshots/3.png}{Запуск финального контейнера со статусом healthy}{fig:3}
+\chapter{ФИНАЛЬНЫЙ АРТЕФАКТ}
+\section{Семантический тег и тег даты}
+\begin{code}
+docker tag pantyukhov-assistant:final pantyukhov-assistant:1.0.0
+docker tag pantyukhov-assistant:final pantyukhov-assistant:$(date +%Y%m%d)
+\end{code}
+Созданы теги 1.0.0 и 20261209 для финального образа.
+Тегирование добавляет ссылки на образ, а не выполняет новую сборку
+и не копирует его слои заново.
+
+\section{Артефакт выполнения}
+\begin{code}
+echo "========================================" && echo "Сборка завершена: $(date '+%d.%m.%Y %H:%M:%S')" && echo "Студент: $(whoami)@$(hostname)" && echo "Образ: pantyukhov-assistant" && echo "========================================" && docker images --filter "reference=pantyukhov-assistant:*" --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}"
+\end{code}
+Стандартный вывод docker images в использованной версии Docker
+содержит дополнительные столбцы. Поэтому вместо выбора седьмого поля
+через awk применён явный шаблон Repository, Tag и Size. Он сохраняет
+все сведения, требуемые заданием, и не зависит от расположения столбцов.
+
+Полученный артефакт:
+\begin{code}
+Сборка завершена: 09.12.2026 04:11:52
+Студент: kidwishes05@DESKTOP-FU6J4OH
+Образ: pantyukhov-assistant
+
+REPOSITORY             TAG             SIZE
+pantyukhov-assistant    1.0.0           261MB
+pantyukhov-assistant    20261209        261MB
+pantyukhov-assistant    final           261MB
+pantyukhov-assistant    before-health   242MB
+pantyukhov-assistant    v3              286MB
+pantyukhov-assistant    v2              242MB
+pantyukhov-assistant    v1              286MB
+\end{code}
+\reportscreenshot{screenshots/4.png}{Финальный артефакт: пользователь, хост, время, теги и размеры}{fig:4}
+\chapter{Сохранение файлов и публикация}
+\section{Правила Git и состав опубликованного коммита}
+Для локальных файлов создан .gitignore со следующими правилами
+(пустые строки между правилами в исходном файле на работу не влияют):
+\begin{code}
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.log
+\end{code}
+В коммит включены только созданные файлы контейнеризации:
+Dockerfile, Dockerfile.optimized, .dockerignore и .gitignore.
+
+\begin{code}
+git add -- Dockerfile Dockerfile.optimized .dockerignore .gitignore
+git diff --cached --stat
+git commit -m "lab2: add Dockerfiles, dockerignore and gitignore"
+git push origin lab-2
+\end{code}
+Локально создан и отправлен коммит \texttt{025e61d}.
+При первом push обычный пароль GitHub был отклонён, поскольку
+парольная аутентификация для Git по HTTPS не поддерживается.
+Установлена GitHub CLI, выполнен самостоятельный вход через браузер
+и настройка gh auth setup-git. Повторный push завершился успешно.
+Пароли и данные авторизации в материалы отчёта не включены.
+
+Ссылка на коммит:
+\url{https://github.com/kidwishes05/course-cont-orch-app/commit/025e61d}.
+Результат публикации четырёх файлов подтверждён на рисунке~\ref{fig:7}.
+\reportscreenshot{screenshots/7.png}{Четыре файла контейнеризации в опубликованном коммите}{fig:7}
+\reportelement{Заключение}
+Собран и проверен первый рабочий образ персонализированного приложения.
+Оптимизация с отключением кеша pip и многоэтапной сборкой уменьшила
+измеренный размер v1 относительно v2 примерно на 43,66 МБ (15,26\%).
+Добавлены правила .dockerignore; продемонстрировано использование кеша
+слоёв при повторной сборке. В финальном образе установлен curl и настроен
+healthcheck; контейнер получил статус healthy. Прирост относительно
+контрольного образа до установки curl составил 18,61 МБ.
+Созданы теги final, 1.0.0 и 20261209, сохранены обязательные артефакты.
+Файлы контейнеризации опубликованы в lab-2.
+
+\begin{thebibliography}{9}
+\bibitem{docker} Docker Documentation. URL:
+\url{https://docs.docker.com/} (дата обращения: 09.12.2026).
+\bibitem{app} FilBTi. Assist-py: исходное приложение. URL:
+\url{https://github.com/FilBTi/assist-py} (дата обращения: 09.12.2026).
+\bibitem{lab} Методические материалы курса: 02-docker-image.md,
+report-format.md и submission.md; файлы задания и требований к сдаче.
+\end{thebibliography}
