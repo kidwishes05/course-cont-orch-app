@@ -1,0 +1,509 @@
+\reportelement{Введение}
+Скриншоты сохранены в оригинальном виде. На иллюстрациях с двумя терминалами в отчёте показана правая часть с результатами; полные исходные изображения доступны в screenshots. Левый терминал на этих снимках поддерживает один и тот же туннель minikube service.
+
+Цель работы — развернуть приложение FastAPI, PostgreSQL и Redis в локальном Kubernetes, заменить описание Docker Compose ресурсами Deployment, Service, ConfigMap, Secret и PersistentVolumeClaim, проверить API и пробы работоспособности. Работа выполнена 14 декабря 2026 года в Ubuntu под WSL2 на Windows с Docker Desktop.
+
+\begin{table}[H]
+\caption{Персональные параметры и окружение}
+\begin{tabularx}{\textwidth}{|p{0.33\textwidth}|X|}\hline
+Параметр & Значение\\\hline
+Обучающийся & Пантюхов Артём Алексеевич\\\hline
+ИСУ, группа & 472337, K3321\\\hline
+Персональный префикс & pantyukhov\\\hline
+Учебный ключ приложения & secret37pantyukhov\\\hline
+База данных & pantyukhov37\\\hline
+Пользователь БД & user\_472337\\\hline
+Порт приложения внутри пода & 8037\\\hline
+NodePort & 30037\\\hline
+Кластер и namespace & pantyukhov-lab5\\\hline
+Образ приложения & pantyukhov-assistant:lab5\\\hline
+Инструменты & minikube v1.39.0, kubectl v1.36.1\\\hline
+Kubernetes и runtime узла & v1.37.0, containerd 2.3.4\\\hline
+\end{tabularx}
+\end{table}
+Рабочая ветка: \url{https://github.com/kidwishes05/course-cont-orch-app/tree/lab-5}. Подтверждённый коммит: f20144b. Код ЛР4 сохранён в предыдущей ветке; Docker Compose продолжал работать независимо от Kubernetes. PostgreSQL в Kubernetes использует новую БД на отдельном PVC, а не Docker-том ЛР3–4.
+
+\chapter{ПОДГОТОВКА ЛОКАЛЬНОГО КЛАСТЕРА}
+\begin{code}
+cd ~/course-cont-orch-app/solutions/assist-py
+git status --short --branch
+command -v kubectl minikube kind
+docker info --format 'CPUs={{.NCPU}} MemoryBytes={{.MemTotal}}'
+docker compose ps
+git switch -c lab-5
+mkdir -p ../reports/lab-5/tools
+curl -fL --retry 3 https://storage.googleapis.com/minikube/releases/latest/minikube-linux-amd64 -o ../reports/lab-5/tools/minikube-linux-amd64
+sudo install -m 0755 ../reports/lab-5/tools/minikube-linux-amd64 /usr/local/bin/minikube
+minikube version
+kubectl version --client
+\end{code}
+В исходном окружении kubectl уже находился в /usr/local/bin, minikube установлен отдельно. Docker предоставлял 32 CPU и 16572928000 байт памяти. Кластеру выделены 2 CPU и 4096 МБ памяти. Установочный файл сохранён в локальных материалах пользователя; в архив отчёта он не включён.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.97\linewidth,height=0.80\textheight,keepaspectratio]{screenshots/12.png}
+\caption{Ветка lab-5, установка minikube и версии инструментов}\label{fig:12}
+\end{figure}
+
+\pagebreak
+
+\begin{code}
+minikube start -p pantyukhov-lab5 --driver=docker --cpus=2 --memory=4096
+minikube status -p pantyukhov-lab5
+kubectl config current-context
+kubectl get nodes -o wide
+kubectl wait --for=condition=Ready node/pantyukhov-lab5 --timeout=180s
+kubectl get nodes -o wide
+kubectl get pods -n kube-system
+\end{code}
+Сначала узел возрастом 10 секунд был NotReady. После ожидания condition=Ready узел стал Ready; системные компоненты находились в Running. Контекст kubectl — pantyukhov-lab5. Minikube использует Docker-драйвер, а контейнеры подов на узле обслуживает containerd. Статус Ready подтверждает готовность узла; он не заменяет проверку приложения.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.97\linewidth,height=0.80\textheight,keepaspectratio]{screenshots/1.png}
+\caption{Узел Ready и системные поды Running}\label{fig:1}
+\end{figure}
+\chapter{ПОДГОТОВКА И ЗАГРУЗКА ОБРАЗА}
+\begin{code}
+mkdir -p ../reports/lab-5/code/before-kubernetes
+cp --update=none app/main.py requirements.txt Dockerfile.optimized ../reports/lab-5/code/before-kubernetes/
+python3 -m py_compile app/main.py
+git diff --stat
+docker build -t pantyukhov-assistant:lab5 -f Dockerfile.optimized .
+minikube image load pantyukhov-assistant:lab5 -p pantyukhov-lab5
+minikube image ls -p pantyukhov-lab5 | grep -F 'pantyukhov-assistant'
+\end{code}
+Перед изменениями сохранены исходники ЛР4. В app/main.py добавлены import socket и импорт datetime/timezone. Корневой ответ и /health теперь содержат hostname=socket.gethostname() и server\_time=datetime.now(timezone.utc).isoformat(). Успешный /health возвращает redis: true вместо строки connected; реальная проверка Redis через PING сохранена. Другие маршруты и хранение заметок не заменялись. Поля hostname и server\_time добавлены именно в / и /health, а не во все ответы API.
+
+\begin{code}
+import socket
+from datetime import datetime, timezone
+
+"hostname": socket.gethostname()
+"server_time": datetime.now(timezone.utc).isoformat()
+"redis": True
+\end{code}
+Последний фрагмент показывает изменённые выражения, а не самостоятельный Python-модуль. Сборка завершилась успешно; предупреждение JSONArgsRecommended не остановило её. В списке образов minikube появился docker.io/library/pantyukhov-assistant:lab5. Образ загружен локально, публикация в Docker Hub не выполнялась.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.97\linewidth,height=0.80\textheight,keepaspectratio]{screenshots/2.png}
+\caption{Сборка образа lab5 и проверка его наличия в minikube}\label{fig:2}
+\end{figure}
+\chapter{NAMESPACE, CONFIGMAP И SECRET}
+\begin{code}
+mkdir -p k8s
+kubectl create namespace pantyukhov-lab5
+kubectl config set-context --current --namespace=pantyukhov-lab5
+kubectl apply -f k8s/app-configmap.yaml -f k8s/app-secret.yaml
+kubectl get configmap pantyukhov-config
+kubectl get secret pantyukhov-secret
+git check-ignore -v k8s/app-secret.yaml
+\end{code}
+ConfigMap содержит шесть несекретных параметров, Secret — APP\_SECRET и POSTGRES\_PASSWORD. Реальный app-secret.yaml оставлен локально и исключён правилом /k8s/app-secret.yaml в .gitignore. В отчёт и архив включён только app-secret.example.yaml с заменителями. Представление stringData удобно для создания Secret, но не означает автоматического шифрования хранения. Применялись конкретные файлы: применение всего k8s/ захватило бы также пример того же Secret и могло перезаписать значения заглушками.
+
+\chapter{POSTGRESQL И REDIS}
+\begin{code}
+kubectl apply -f k8s/postgres-pvc.yaml -f k8s/postgres-deployment.yaml -f k8s/postgres-service.yaml
+kubectl rollout status deployment/pantyukhov-postgres --timeout=180s
+kubectl get pvc
+kubectl get pods -l app=pantyukhov-postgres
+kubectl get service pantyukhov-postgres
+\end{code}
+PVC pantyukhov-pgdata получил Bound, 1Gi, ReadWriteOnce и StorageClass standard. PostgreSQL запущен одной репликой Deployment со стратегией Recreate. Под 1/1 Running, Service pantyukhov-postgres имеет тип ClusterIP и порт 5432. Хранилище Kubernetes не является прежним Docker-томом с похожим именем. Сохранность заметок после пересоздания пода в этой работе отдельно не проверялась.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.97\linewidth,height=0.80\textheight,keepaspectratio]{screenshots/3.png}
+\caption{PostgreSQL: PVC Bound, под Running и ClusterIP Service}\label{fig:3}
+\end{figure}
+\begin{code}
+kubectl apply -f k8s/redis-deployment.yaml -f k8s/redis-service.yaml
+kubectl rollout status deployment/pantyukhov-redis --timeout=180s
+kubectl describe pod -l app=pantyukhov-redis
+minikube image load redis:7-alpine -p pantyukhov-lab5
+kubectl rollout restart deployment/pantyukhov-redis
+kubectl rollout status deployment/pantyukhov-redis --timeout=180s
+kubectl exec deployment/pantyukhov-redis -- redis-cli ping
+kubectl get pods
+kubectl get services
+\end{code}
+Первый Redis-под получил ImagePullBackOff. В Events показан EOF на запросе манифеста redis:7-alpine к registry-1.docker.io. Команда exec не могла найти контейнер, поскольку он ещё не был создан. Образ загружен из локального Docker в minikube, затем Deployment перезапущен. Новый под получил 1/1 Running, redis-cli вернул PONG. На промежуточном снимке старый под имел Completed; на финальном снимке остался только действующий Redis-под. Причина сетевого EOF точнее не установлена.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.97\linewidth,height=0.80\textheight,keepaspectratio]{screenshots/13.png}
+\caption{Диагностика Redis: ImagePullBackOff и EOF в Events}\label{fig:13}
+\end{figure}
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.97\linewidth,height=0.80\textheight,keepaspectratio]{screenshots/4.png}
+\caption{Redis после локальной загрузки образа: успешный rollout и PONG}\label{fig:4}
+\end{figure}
+\chapter{DEPLOYMENT ПРИЛОЖЕНИЯ И ДОСТУП ЧЕРЕЗ SERVICE}
+\begin{code}
+kubectl apply -f k8s/app-deployment.yaml -f k8s/app-service.yaml
+kubectl rollout status deployment/pantyukhov-assistant --timeout=180s
+kubectl get pods
+kubectl get services
+minikube service pantyukhov-assistant -p pantyukhov-lab5 -n pantyukhov-lab5 --url
+\end{code}
+Deployment запустил одну реплику образа lab5 с imagePullPolicy: IfNotPresent. envFrom получает настройки из ConfigMap и Secret. DATABASE\_URL собирается из этих переменных с адресом pantyukhov-postgres:5432. Приложение использует Service Redis pantyukhov-redis:6379. Все три пода стали 1/1 Running; приложение доступно через NodePort 30037, направленный на 8037.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.97\linewidth,height=0.80\textheight,keepaspectratio]{screenshots/5.png}
+\caption{Все три пода Running и NodePort приложения}\label{fig:5}
+\end{figure}
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.97\linewidth,height=0.80\textheight,keepaspectratio]{screenshots/6.png}
+\caption{Туннель minikube service и адрес 127.0.0.1:34031}\label{fig:6}
+\end{figure}
+
+\pagebreak
+
+Minikube выдал http://127.0.0.1:34031 и предупредил о необходимости держать терминал открытым. Этот процесс поддерживал туннель. Проверки API выполнялись во втором терминале Ubuntu. Временный порт туннеля 34031, NodePort 30037 и внутренний порт приложения 8037 имеют разные роли. Сервисы БД и Redis не публиковались на персональные хостовые порты Compose 5467 и 6407. Доступ к приложению ЛР4 на localhost:8037 не использовался для проверок Kubernetes.
+
+\chapter{ПРОВЕРКА API И КЭШИРОВАНИЯ}
+\begin{code}
+curl -sS -w '\n' http://127.0.0.1:34031/
+curl -sS -w '\n' http://127.0.0.1:34031/health
+kubectl get pods -l app=pantyukhov-assistant
+curl -sS -w '\n' -X POST http://127.0.0.1:34031/notes -H "Content-Type: application/json" -d '{"text":"ЛР5: заметка в Kubernetes"}'
+curl -sS -w '\n' http://127.0.0.1:34031/notes
+curl -sS -w '\n' http://127.0.0.1:34031/weather/Moscow
+curl -sS -w '\n' http://127.0.0.1:34031/weather/Moscow
+curl -sS -w '\n' http://127.0.0.1:34031/cache/stats
+\end{code}
+Корневой ответ содержит приветствие pantyukhov, hostname pantyukhov-assistant-7f6c54db89-tllmt и server\_time с +00:00. Имя совпадает с именем Kubernetes-пода. /health сообщает status: healthy, owner: pantyukhov, database: connected, redis: true. Серверное время указано в UTC; время подписи терминала — MSK.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.97\linewidth,height=0.80\textheight,keepaspectratio,trim=639.783bp 0bp 0bp 0bp,clip]{screenshots/7.png}
+\caption{Ответы API: владелец, hostname пода, server\_time и redis=true}\label{fig:7}
+\end{figure}
+POST /notes создал note\_id=1, total=1; GET вернул «ЛР5: заметка в Kubernetes». Первый запрос Moscow получил source: api, повторный — source: cache. Статистика: owner=pantyukhov, ttl\_seconds=120, cached\_count=1, cached\_cities=[moscow]. Это отдельная запись в новой БД Kubernetes; две заметки Compose в неё не переносились.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.97\linewidth,height=0.80\textheight,keepaspectratio,trim=639.783bp 0bp 0bp 0bp,clip]{screenshots/8.png}
+\caption{Заметка в PostgreSQL и кэширование api $\rightarrow$ cache}\label{fig:8}
+\end{figure}
+\chapter{READINESS и LIVENESS}
+\begin{code}
+kubectl describe pod -l app=pantyukhov-assistant
+kubectl logs deployment/pantyukhov-assistant --tail=20
+kubectl get configmap pantyukhov-config -o jsonpath='{.data.APP_OWNER}{"\n"}'
+\end{code}
+Readiness приложения: HTTP GET /health на именованном порту http=8037, initialDelaySeconds=5, periodSeconds=10, timeoutSeconds=5. Liveness: тот же маршрут, initialDelaySeconds=15, periodSeconds=20, timeoutSeconds=5. На снимке обе пробы имеют failureThreshold=3 и successThreshold=1; Ready и ContainersReady равны True. Логи содержат ответы 200 OK. Из ConfigMap прочитан APP\_OWNER=pantyukhov.
+
+Readiness управляет готовностью пода получать обычный трафик через Service. Неудача readiness не перезапускает контейнер. Liveness при достижении порога неудач приводит к перезапуску контейнера kubelet. Обе пробы по заданию используют /health, проверяющий БД и Redis, поэтому длительный отказ внешней зависимости способен вызвать перезапуски приложения. Имитация отказов и измерение восстановления в этой работе не проводились. Docker HEALTHCHECK образа не заменяет пробы Kubernetes.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.97\linewidth,height=0.80\textheight,keepaspectratio,trim=639.783bp 0bp 0bp 0bp,clip]{screenshots/9.png}
+\caption{Readiness, liveness, Ready=True, логи и APP\_OWNER из ConfigMap}\label{fig:9}
+\end{figure}
+\chapter{МАНИФЕСТЫ KUBERNETES}
+Ниже приведено содержимое десяти опубликованных YAML-файлов: по одному ресурсу на файл. Манифест namespace сохранён после первоначального создания namespace командой create. В разделе Secret приведён исключительно пример; настоящий пароль в листинги не включён.
+
+\section{namespace.yaml}
+\begin{code}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pantyukhov-lab5
+\end{code}
+\section{app-configmap.yaml}
+\begin{code}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pantyukhov-config
+  namespace: pantyukhov-lab5
+data:
+  APP_OWNER: "pantyukhov"
+  PORT: "8037"
+  POSTGRES_USER: "user_472337"
+  POSTGRES_DB: "pantyukhov37"
+  REDIS_URL: "redis://pantyukhov-redis:6379/0"
+  CACHE_TTL: "120"
+\end{code}
+\section{app-secret.example.yaml}
+\begin{code}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pantyukhov-secret
+  namespace: pantyukhov-lab5
+type: Opaque
+stringData:
+  APP_SECRET: "replace_with_your_secret"
+  POSTGRES_PASSWORD: "replace_with_your_password"
+\end{code}
+\section{postgres-pvc.yaml}
+\begin{code}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pantyukhov-pgdata
+  namespace: pantyukhov-lab5
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+\end{code}
+\section{postgres-deployment.yaml}
+\begin{code}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pantyukhov-postgres
+  namespace: pantyukhov-lab5
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: pantyukhov-postgres
+  template:
+    metadata:
+      labels:
+        app: pantyukhov-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:15
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                configMapKeyRef:
+                  name: pantyukhov-config
+                  key: POSTGRES_USER
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: pantyukhov-config
+                  key: POSTGRES_DB
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: pantyukhov-secret
+                  key: POSTGRES_PASSWORD
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: pgdata
+          persistentVolumeClaim:
+            claimName: pantyukhov-pgdata
+\end{code}
+
+\pagebreak
+
+\section{postgres-service.yaml}
+\begin{code}
+apiVersion: v1
+kind: Service
+metadata:
+  name: pantyukhov-postgres
+  namespace: pantyukhov-lab5
+spec:
+  type: ClusterIP
+  selector:
+    app: pantyukhov-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+\end{code}
+\section{redis-deployment.yaml}
+\begin{code}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pantyukhov-redis
+  namespace: pantyukhov-lab5
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pantyukhov-redis
+  template:
+    metadata:
+      labels:
+        app: pantyukhov-redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          ports:
+            - name: redis
+              containerPort: 6379
+          readinessProbe:
+            exec:
+              command:
+                - redis-cli
+                - ping
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command:
+                - redis-cli
+                - ping
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+\end{code}
+\section{redis-service.yaml}
+\begin{code}
+apiVersion: v1
+kind: Service
+metadata:
+  name: pantyukhov-redis
+  namespace: pantyukhov-lab5
+spec:
+  type: ClusterIP
+  selector:
+    app: pantyukhov-redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: 6379
+\end{code}
+
+\pagebreak
+
+\section{app-deployment.yaml}
+\begin{code}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pantyukhov-assistant
+  namespace: pantyukhov-lab5
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pantyukhov-assistant
+  template:
+    metadata:
+      labels:
+        app: pantyukhov-assistant
+    spec:
+      containers:
+        - name: app
+          image: pantyukhov-assistant:lab5
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8037
+          envFrom:
+            - configMapRef:
+                name: pantyukhov-config
+            - secretRef:
+                name: pantyukhov-secret
+          env:
+            - name: DATABASE_URL
+              value: "postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@pantyukhov-postgres:5432/$(POSTGRES_DB)"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+\end{code}
+\section{app-service.yaml}
+\begin{code}
+apiVersion: v1
+kind: Service
+metadata:
+  name: pantyukhov-assistant
+  namespace: pantyukhov-lab5
+spec:
+  type: NodePort
+  selector:
+    app: pantyukhov-assistant
+  ports:
+    - name: http
+      port: 8037
+      targetPort: http
+      nodePort: 30037
+\end{code}
+\chapter{ФИНАЛЬНЫЙ АРТЕФАКТ И ПУБЛИКАЦИЯ}
+\begin{code}
+echo "ЛР5: $(date '+%d.%m.%Y %H:%M:%S')"
+echo "Студент: $(whoami)@$(hostname)"
+kubectl config current-context
+kubectl get pods -o wide
+kubectl get services
+kubectl get pvc
+curl -sS -w '\n' http://127.0.0.1:34031/health
+curl -sS -w '\n' http://127.0.0.1:34031/notes
+\end{code}
+Итоговый артефакт сформирован 14.12.2026 в 22:01:00 по времени терминала. Видны пользователь kidwishes05@DESKTOP-FU6J4OH и контекст pantyukhov-lab5. Все три пода Running и 1/1, число перезапусков 0. PVC Bound; сервисы БД и Redis — ClusterIP, приложение — NodePort. Health и сохранённая заметка доступны через туннель.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.97\linewidth,height=0.80\textheight,keepaspectratio,trim=639.783bp 0bp 0bp 0bp,clip]{screenshots/10.png}
+\caption{Финальный артефакт: поды, сервисы, PVC, health и заметки}\label{fig:10}
+\end{figure}
+\begin{code}
+git add -- .gitignore app/main.py k8s/namespace.yaml k8s/app-configmap.yaml k8s/app-secret.example.yaml k8s/postgres-pvc.yaml k8s/postgres-deployment.yaml k8s/postgres-service.yaml k8s/redis-deployment.yaml k8s/redis-service.yaml k8s/app-deployment.yaml k8s/app-service.yaml
+git diff --cached --stat
+git diff --cached --check
+git check-ignore -v k8s/app-secret.yaml
+git commit -m "lab5: deploy app PostgreSQL and Redis to Kubernetes"
+git push -u origin lab-5
+git status --short --branch
+git log -1 --oneline
+\end{code}
+Опубликован коммит f20144b: 12 файлов, 226 добавлений и 1 удаление. В него входят .gitignore, app/main.py и десять YAML-файлов с безопасным примером Secret. Реальный app-secret.yaml исключён, README.md и ../reports/ остались неотслеживаемыми. Проверка форматирования не вывела ошибок. Ветка lab-5 синхронизирована с origin/lab-5. Ссылка на коммит: \url{https://github.com/kidwishes05/course-cont-orch-app/commit/f20144b}.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.97\linewidth,height=0.80\textheight,keepaspectratio,trim=639.783bp 0bp 0bp 0bp,clip]{screenshots/14.png}
+\caption{Проверка 12 файлов коммита и исключения настоящего Secret}\label{fig:14}
+\end{figure}
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.97\linewidth,height=0.80\textheight,keepaspectratio,trim=639.783bp 0bp 0bp 0bp,clip]{screenshots/11.png}
+\caption{Коммит f20144b и успешная отправка ветки lab-5}\label{fig:11}
+\end{figure}
+
+\chapter{ВЫВОДЫ}
+Приложение развёрнуто в локальном Kubernetes с PostgreSQL и Redis. ConfigMap и Secret разделяют обычные параметры и чувствительные значения; PVC предоставляет хранилище БД. Проверены API заметок, переход погоды из api в cache, hostname пода и server\_time. Readiness и liveness настроены и видны в describe, под Ready. Код и манифесты опубликованы в lab-5.
+
