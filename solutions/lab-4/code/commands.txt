@@ -1,0 +1,195 @@
+wsl -d Ubuntu
+cd ~/course-cont-orch-app/solutions/assist-py
+docker version
+docker compose version
+docker ps -a --filter "name=pantyukhov" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+git status --short --branch
+git switch -c lab-4
+docker volume inspect pantyukhov-pgdata --format 'Name={{.Name}} Driver={{.Driver}}'
+
+APP_OWNER=pantyukhov
+APP_SECRET=replace_with_your_secret
+APP_PORT=8037
+POSTGRES_USER=user_472337
+POSTGRES_PASSWORD=replace_with_your_password
+POSTGRES_DB=pantyukhov37
+PG_PORT=5467
+REDIS_PORT=6407
+CACHE_TTL=120
+
+docker compose config --quiet
+docker compose config --services
+docker rename pantyukhov-assistant pantyukhov-assistant-lab3
+docker rename pantyukhov-postgres pantyukhov-postgres-lab3
+docker compose up -d --build --wait --wait-timeout 180
+docker compose ps
+curl -sS -w '\n' http://localhost:8037/
+curl -sS -w '\n' http://localhost:8037/health
+curl -sS -w '\n' http://localhost:8037/notes
+
+mkdir -p ../reports/lab-4/code/before-redis
+cp --update=none app/main.py requirements.txt Dockerfile.optimized docker-compose.yml ../reports/lab-4/code/before-redis/
+python3 ../reports/lab-4/code/enable_redis.py
+python3 -m py_compile app/main.py
+git diff --stat
+
+@app.get("/weather/{city}")
+async def weather(city: str):
+    cache_key = f"weather:{OWNER}:{city.strip().lower()}"
+    cached = await app.state.redis.get(cache_key)
+    if cached is not None:
+        result = json.loads(cached)
+        result["source"] = "cache"
+        return result
+
+    result = await fetch_weather(city)
+    if "error" in result:
+        return result
+
+    result["source"] = "api"
+    await app.state.redis.setex(
+        cache_key,
+        CACHE_TTL,
+        json.dumps(result, ensure_ascii=False),
+    )
+    return result
+
+
+@app.get("/cache/stats")
+async def cache_stats():
+    prefix = f"weather:{OWNER}:"
+    cities = [
+        key[len(prefix):]
+        async for key in app.state.redis.scan_iter(match=prefix + "*")
+    ]
+    return {
+        "owner": OWNER,
+        "ttl_seconds": CACHE_TTL,
+        "cached_count": len(cities),
+        "cached_cities": sorted(cities),
+    }
+
+name: pantyukhov-lab4
+
+services:
+  db:
+    image: postgres:15
+    container_name: pantyukhov-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "${PG_PORT}:5432"
+    volumes:
+      - pantyukhov-pgdata:/var/lib/postgresql/data
+    networks:
+      - pantyukhov-backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: pantyukhov-redis
+    ports:
+      - "${REDIS_PORT}:6379"
+    networks:
+      - pantyukhov-backend
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile.optimized
+    image: pantyukhov-assistant:lab4
+    container_name: pantyukhov-assistant
+    ports:
+      - "${APP_PORT}:${APP_PORT}"
+    environment:
+      PORT: ${APP_PORT}
+      APP_OWNER: ${APP_OWNER}
+      APP_SECRET: ${APP_SECRET}
+      REDIS_URL: redis://redis:6379/0
+      CACHE_TTL: ${CACHE_TTL}
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+    volumes:
+      - ./config:/app/config:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - pantyukhov-backend
+
+volumes:
+  pantyukhov-pgdata:
+    external: true
+    name: pantyukhov-pgdata
+
+networks:
+  pantyukhov-backend:
+    external: true
+    name: pantyukhov-backend
+
+docker compose up -d --build --wait --wait-timeout 180
+docker compose ps
+curl -sS -w '\n' http://localhost:8037/health
+docker compose exec redis redis-cli ping
+curl -sS -w '\n' http://localhost:8037/notes
+
+curl -sS -w '\n' http://localhost:8037/weather/Moscow
+curl -sS -w '\n' http://localhost:8037/weather/Moscow
+curl -sS -w '\n' http://localhost:8037/cache/stats
+docker compose exec redis redis-cli KEYS 'weather:pantyukhov:*'
+docker compose exec redis redis-cli TTL weather:pantyukhov:moscow
+
+docker compose logs --timestamps --tail=30 db redis app
+docker network inspect pantyukhov-backend --format '{{range .Containers}}{{println .Name .IPv4Address}}{{end}}'
+docker volume ls --filter "name=pantyukhov"
+
+docker compose -f docker-compose.scale.yml config --quiet
+docker compose down
+docker compose -f docker-compose.scale.yml up -d --build --scale app=3 --wait --wait-timeout 180
+docker compose -f docker-compose.scale.yml ps
+
+curl -sS -w '\n' http://localhost:60798/health
+curl -sS -w '\n' http://localhost:60799/health
+curl -sS -w '\n' http://localhost:60800/health
+curl -sS -w '\n' http://localhost:60798/weather/London
+curl -sS -w '\n' http://localhost:60799/weather/London
+curl -sS -w '\n' http://localhost:60800/weather/London
+curl -sS -w '\n' http://localhost:60800/cache/stats
+
+docker compose -f docker-compose.scale.yml down
+docker compose up -d --wait --wait-timeout 180
+docker compose ps
+curl -sS -w '\n' http://localhost:8037/health
+curl -sS -w '\n' http://localhost:8037/notes
+
+curl -sS -w '\n' http://localhost:8037/weather/Moscow
+echo "ЛР4 завершена: $(date '+%d.%m.%Y %H:%M:%S')"
+echo "Студент: $(whoami)@$(hostname)"
+docker compose ps
+docker network ls --filter "name=pantyukhov"
+docker volume ls --filter "name=pantyukhov"
+docker compose exec redis redis-cli KEYS 'weather:pantyukhov:*'
+curl -fsS http://localhost:8037/cache/stats | python3 -m json.tool
+
+git add -- app/main.py requirements.txt docker-compose.yml docker-compose.scale.yml
+git diff --cached --stat
+git diff --cached --check
+git check-ignore -v .env
+git commit -m "lab4: add Docker Compose and Redis weather cache"
+git push -u origin lab-4
+git status --short --branch
+git log -1 --oneline

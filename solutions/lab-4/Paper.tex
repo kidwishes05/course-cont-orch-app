@@ -1,0 +1,299 @@
+\reportelement{Введение}
+Цель работы — перенести приложение, PostgreSQL и Redis в Docker Compose, организовать кэширование погоды и проверить работу трёх экземпляров приложения с общими хранилищами. Работа выполнена 14 декабря 2026 года в Ubuntu под WSL2. Docker Engine: 29.10.1; Docker Compose: v5.8.1.
+
+\begin{table}[H]
+\caption{Персональные параметры}
+\begin{tabularx}{\textwidth}{|p{0.33\textwidth}|X|}\hline
+Параметр & Значение\\\hline
+ФИО & Пантюхов Артём Алексеевич\\\hline
+ИСУ, группа & 472337, K3321\\\hline
+Префикс & pantyukhov\\\hline
+PostgreSQL на хосте & 5430 + 37 = 5467\\\hline
+Redis на хосте & 6370 + 37 = 6407\\\hline
+Приложение & 8000 + 37 = 8037\\\hline
+База данных & pantyukhov37\\\hline
+Пользователь БД & user\_472337\\\hline
+Ключ приложения & secret37pantyukhov\\\hline
+TTL кэша & 120 секунд\\\hline
+\end{tabularx}
+\end{table}
+Репозиторий: \url{https://github.com/kidwishes05/course-cont-orch-app/tree/lab-4}. Имена БД и пользователя сохранены из ЛР3. Пароли относятся к учебной среде; файл .env не включён в архив и Git.
+
+\chapter{ПОДГОТОВКА ПРОЕКТА}
+\begin{code}
+wsl -d Ubuntu
+cd ~/course-cont-orch-app/solutions/assist-py
+docker version
+docker compose version
+docker ps -a --filter "name=pantyukhov" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+git status --short --branch
+git switch -c lab-4
+docker volume inspect pantyukhov-pgdata --format 'Name={{.Name}} Driver={{.Driver}}'
+\end{code}
+Ветка lab-4 создана от синхронизированной lab-3. Том pantyukhov-pgdata сохранился. Docker Desktop предоставляет движок через интеграцию WSL; отдельный dockerd внутри Ubuntu не запускался. Старые контейнеры оказались остановлены.
+
+\reportscreenshot{screenshots/10.png}{Вход в WSL, версии Docker и Compose, исходное состояние}{fig:10}
+\reportscreenshot{screenshots/11.png}{Создание ветки lab-4 и проверка существующего тома}{fig:11}
+\section{ПЕРЕМЕННЫЕ ОКРУЖЕИЯ И БЕЗОПАСНЫЙ ПРИМЕР}
+В solutions/assist-py/.env записаны APP\_OWNER, APP\_SECRET, APP\_PORT, POSTGRES\_USER, POSTGRES\_PASSWORD, POSTGRES\_DB, PG\_PORT, REDIS\_PORT и CACHE\_TTL. git check-ignore -v .env подтвердил правило исключения. Ниже приведён .env.example с заменителями секретных значений. Он подготовлен при оформлении отчёта, а в опубликованный коммит b9550bc пока не входит.
+
+\begin{code}
+APP_OWNER=pantyukhov
+APP_SECRET=replace_with_your_secret
+APP_PORT=8037
+POSTGRES_USER=user_472337
+POSTGRES_PASSWORD=replace_with_your_password
+POSTGRES_DB=pantyukhov37
+PG_PORT=5467
+REDIS_PORT=6407
+CACHE_TTL=120
+\end{code}
+\chapter{БАЗОВЫЙ ЗАПУСК И POSTGRESQL}
+Первоначальный docker-compose.yml содержал db и app. Существующие остановленные контейнеры переименованы с суффиксом -lab3, чтобы освободить имена. Том и сеть подключены как внешние ресурсы с точными именами из ЛР3.
+
+\begin{code}
+docker compose config --quiet
+docker compose config --services
+docker rename pantyukhov-assistant pantyukhov-assistant-lab3
+docker rename pantyukhov-postgres pantyukhov-postgres-lab3
+docker compose up -d --build --wait --wait-timeout 180
+docker compose ps
+curl -sS -w '\n' http://localhost:8037/
+curl -sS -w '\n' http://localhost:8037/health
+curl -sS -w '\n' http://localhost:8037/notes
+\end{code}
+Первая попытка сборки завершилась EOF при запросе метаданных python:3.11-slim к registry-1.docker.io. curl к /v2/ вернул ожидаемый HTTP 401, затем docker pull python:3.11-slim прошёл успешно. VPN оставался включён: причиной ошибки его считать нельзя. Повторная сборка завершилась, оба сервиса получили healthy. Обе заметки ЛР3 доступны через API.
+
+\reportscreenshot{screenshots/12.png}{Успешная сборка и первый запуск двух сервисов}{fig:12}
+\reportscreenshot{screenshots/1.png}{Базовый запуск Compose, API и сохранённые заметки}{fig:1}
+\section{Персональные и внутренние порты}
+Публикация 5467:5432 означает: хост принимает соединение на персональном 5467 и направляет его PostgreSQL на внутренний 5432. Для Redis действует 6407:6379, для приложения — 8037:8037. Приложение внутри сети обращается к db:5432 и redis:6379; эти соединения не проходят через опубликованные порты хоста. Стандартные внутренние порты не заменяют персональные внешние порты. При масштабировании внутренний 8037 сохраняется, а внешние порты назначаются автоматически по условию этапа.
+
+\chapter{REDIS И КЭШИРОВАНИЕ}
+\begin{code}
+mkdir -p ../reports/lab-4/code/before-redis
+cp --update=none app/main.py requirements.txt Dockerfile.optimized docker-compose.yml ../reports/lab-4/code/before-redis/
+python3 ../reports/lab-4/code/enable_redis.py
+python3 -m py_compile app/main.py
+git diff --stat
+\end{code}
+До изменений сохранены резервные копии файлов. В зависимости добавлен redis>=5.0,<6.0. Существующая функция погоды переименована в fetch\_weather; её обращения к Open-Meteo сохранены. Новая weather проверяет Redis, при промахе вызывает fetch\_weather и сохраняет успешный результат через SETEX. Ошибочные результаты API не кэшируются. Синтаксическая проверка Python прошла без ошибок.
+
+\reportscreenshot{screenshots/13.png}{Применение изменений Python и синтаксическая проверка}{fig:13}
+Клиент Redis из redis.asyncio создаётся в lifespan, проверяется PING и сохраняется в app.state.redis. Асинхронный контекст закрывает клиент при завершении приложения; существующий finally закрывает пул PostgreSQL. /health выполняет SELECT 1 и PING, возвращая HTTP 503 при обработанных ошибках БД или Redis. Поэтому healthy приложения здесь проверяет обе зависимости.
+
+\section{Обработчики кэша}
+\begin{code}
+@app.get("/weather/{city}")
+async def weather(city: str):
+    cache_key = f"weather:{OWNER}:{city.strip().lower()}"
+    cached = await app.state.redis.get(cache_key)
+    if cached is not None:
+        result = json.loads(cached)
+        result["source"] = "cache"
+        return result
+
+    result = await fetch_weather(city)
+    if "error" in result:
+        return result
+
+    result["source"] = "api"
+    await app.state.redis.setex(
+        cache_key,
+        CACHE_TTL,
+        json.dumps(result, ensure_ascii=False),
+    )
+    return result
+
+
+@app.get("/cache/stats")
+async def cache_stats():
+    prefix = f"weather:{OWNER}:"
+    cities = [
+        key[len(prefix):]
+        async for key in app.state.redis.scan_iter(match=prefix + "*")
+    ]
+    return {
+        "owner": OWNER,
+        "ttl_seconds": CACHE_TTL,
+        "cached_count": len(cities),
+        "cached_cities": sorted(cities),
+    }
+\end{code}
+Ключ weather:pantyukhov:moscow включает владельца и нормализованное имя города. JSON хранит поля ответа погоды. TTL равен 120 секундам; чтение не продлевает срок. /cache/stats перебирает подходящие ключи через SCAN и сообщает владельца, TTL из настроек, число городов и их список. Это текущий снимок, а не история запросов и не счётчик попаданий.
+
+\section{Полная конфигурация Compose}
+\begin{code}
+name: pantyukhov-lab4
+
+services:
+  db:
+    image: postgres:15
+    container_name: pantyukhov-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "${PG_PORT}:5432"
+    volumes:
+      - pantyukhov-pgdata:/var/lib/postgresql/data
+    networks:
+      - pantyukhov-backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: pantyukhov-redis
+    ports:
+      - "${REDIS_PORT}:6379"
+    networks:
+      - pantyukhov-backend
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile.optimized
+    image: pantyukhov-assistant:lab4
+    container_name: pantyukhov-assistant
+    ports:
+      - "${APP_PORT}:${APP_PORT}"
+    environment:
+      PORT: ${APP_PORT}
+      APP_OWNER: ${APP_OWNER}
+      APP_SECRET: ${APP_SECRET}
+      REDIS_URL: redis://redis:6379/0
+      CACHE_TTL: ${CACHE_TTL}
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+    volumes:
+      - ./config:/app/config:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - pantyukhov-backend
+
+volumes:
+  pantyukhov-pgdata:
+    external: true
+    name: pantyukhov-pgdata
+
+networks:
+  pantyukhov-backend:
+    external: true
+    name: pantyukhov-backend
+\end{code}
+depends\_on с condition: service\_healthy откладывает запуск app до готовности db и redis. PostgreSQL проверяется pg\_isready, Redis — redis-cli ping. Healthcheck приложения унаследован из Dockerfile.optimized: curl -f к /health. Тома и сеть external: true не создаются этим файлом: они уже существовали после ЛР3. При переносе на чистую машину их потребуется создать заранее.
+
+\begin{code}
+docker compose up -d --build --wait --wait-timeout 180
+docker compose ps
+curl -sS -w '\n' http://localhost:8037/health
+docker compose exec redis redis-cli ping
+curl -sS -w '\n' http://localhost:8037/notes
+\end{code}
+Получены три сервиса healthy, PONG от Redis и ответ health с database: connected и redis: connected. Две заметки PostgreSQL сохранились.
+
+\reportscreenshot{screenshots/2.png}{Три сервиса healthy, проверка Redis и PostgreSQL}{fig:2}
+\chapter{ПРОВЕРКА КЭША, ПОРЯДКА ЗАПУСКА И СЕТИ}
+\begin{code}
+curl -sS -w '\n' http://localhost:8037/weather/Moscow
+curl -sS -w '\n' http://localhost:8037/weather/Moscow
+curl -sS -w '\n' http://localhost:8037/cache/stats
+docker compose exec redis redis-cli KEYS 'weather:pantyukhov:*'
+docker compose exec redis redis-cli TTL weather:pantyukhov:moscow
+\end{code}
+Первый ответ содержит source: api, второй — source: cache. Статистика: owner=pantyukhov, ttl\_seconds=120, cached\_count=1, cached\_cities=[moscow]. Redis показывает weather:pantyukhov:moscow; TTL на скриншоте равен 120. Значения погоды относятся к моменту запроса и не являются постоянной частью результата.
+
+\reportscreenshot{screenshots/3.png}{Погода из API и кэша, статистика, ключ и TTL}{fig:3}
+\begin{code}
+docker compose logs --timestamps --tail=30 db redis app
+docker network inspect pantyukhov-backend --format '{{range .Containers}}{{println .Name .IPv4Address}}{{end}}'
+docker volume ls --filter "name=pantyukhov"
+\end{code}
+Логи: PostgreSQL готов принимать подключения в 18:11:12 UTC; Redis — в 18:18:11 UTC; запуск приложения завершён в 18:18:17 UTC. Вывод сгруппирован по сервисам, поэтому порядок строк нужно оценивать по временным меткам. В сети находятся pantyukhov-postgres (172.18.0.2), pantyukhov-redis (172.18.0.3) и pantyukhov-assistant (172.18.0.4). Эти адреса являются наблюдением, а не настройками приложения. PostgreSQL выполнил восстановление после прежнего некорректного завершения и затем сообщил готовность; успешное чтение заметок подтверждает доступность данных.
+
+\reportscreenshot{screenshots/4.png}{Логи запуска, три контейнера в общей сети и том}{fig:4}
+\chapter{МАСШТАБИРОВАНИЕ ПРИЛОЖЕНИЯ}
+В отдельном docker-compose.scale.yml сохранены БД, Redis, подключения и healthcheck. У app удалён container\_name, а публикация изменена на единственную запись \$\{APP\_PORT\}. Docker автоматически выделяет отдельный внешний порт каждому экземпляру. Основной файл сохранён.
+
+\begin{code}
+docker compose -f docker-compose.scale.yml config --quiet
+docker compose down
+docker compose -f docker-compose.scale.yml up -d --build --scale app=3 --wait --wait-timeout 180
+docker compose -f docker-compose.scale.yml ps
+\end{code}
+Запущены пять контейнеров healthy: БД, Redis и pantyukhov-lab4-app-1, app-2, app-3. Приложения получили внешние порты 60798, 60799, 60800, каждый направлен на внутренний 8037. Это автоматически назначенные значения конкретного запуска; после пересоздания они могут измениться. Балансировщик нагрузки в работе не настраивался.
+
+\reportscreenshot{screenshots/5.png}{Запуск трёх экземпляров app с разными портами}{fig:5}
+\begin{code}
+curl -sS -w '\n' http://localhost:60798/health
+curl -sS -w '\n' http://localhost:60799/health
+curl -sS -w '\n' http://localhost:60800/health
+curl -sS -w '\n' http://localhost:60798/weather/London
+curl -sS -w '\n' http://localhost:60799/weather/London
+curl -sS -w '\n' http://localhost:60800/weather/London
+curl -sS -w '\n' http://localhost:60800/cache/stats
+\end{code}
+Все три health отвечают успешно. Первый экземпляр получил Лондон от API, второй и третий вернули source: cache. Статистика третьего экземпляра показывает london. Следовательно, кэш общий между процессами приложения, а не отдельный Python-словарь в каждой реплике.
+
+\reportscreenshot{screenshots/6.png}{Общий Redis-кэш для трёх экземпляров приложения}{fig:6}
+\section{Возврат к основному запуску}
+\begin{code}
+docker compose -f docker-compose.scale.yml down
+docker compose up -d --wait --wait-timeout 180
+docker compose ps
+curl -sS -w '\n' http://localhost:8037/health
+curl -sS -w '\n' http://localhost:8037/notes
+\end{code}
+Основной запуск восстановлен на 8037. Все три сервиса healthy; две заметки по-прежнему доступны. Явный постоянный том Redis не настроен, поэтому сохранность его кэша после пересоздания не гарантируется. Кэш восстанавливается новыми запросами к API. PostgreSQL использует прежний внешний именованный том.
+
+\reportscreenshot{screenshots/7.png}{Возврат к основной конфигурации и сохранность заметок}{fig:7}
+\chapter{ФИНАЛЬНЫЙ АРТЕФАКТ И ПУБЛИКАЦИЯ}
+\begin{code}
+curl -sS -w '\n' http://localhost:8037/weather/Moscow
+echo "ЛР4 завершена: $(date '+%d.%m.%Y %H:%M:%S')"
+echo "Студент: $(whoami)@$(hostname)"
+docker compose ps
+docker network ls --filter "name=pantyukhov"
+docker volume ls --filter "name=pantyukhov"
+docker compose exec redis redis-cli KEYS 'weather:pantyukhov:*'
+curl -fsS http://localhost:8037/cache/stats | python3 -m json.tool
+\end{code}
+Итоговый артефакт выполнен 14.12.2026 в 21:26:26 по времени терминала (MSK). Видны kidwishes05@DESKTOP-FU6J4OH, три сервиса healthy, порты 8037, 5467, 6407, сеть pantyukhov-backend и том pantyukhov-pgdata. После повторного заполнения кэша статистика содержит moscow.
+
+\reportscreenshot{screenshots/8.png}{Финальный артефакт с временем, владельцем и инфраструктурой}{fig:8}
+
+\pagebreak
+
+\begin{code}
+git add -- app/main.py requirements.txt docker-compose.yml docker-compose.scale.yml
+git diff --cached --stat
+git diff --cached --check
+git check-ignore -v .env
+git commit -m "lab4: add Docker Compose and Redis weather cache"
+git push -u origin lab-4
+git status --short --branch
+git log -1 --oneline
+\end{code}
+Создан и отправлен коммит b9550bc: четыре файла, 201 добавление и 6 удалений. Проверка форматирования не вывела ошибок. Ветки lab-4 и origin/lab-4 указывают на один коммит. Неотслеживаемые README.md и ../reports/ остались локально. Ссылка: \url{https://github.com/kidwishes05/course-cont-orch-app/commit/b9550bc}.
+
+\reportscreenshot{screenshots/14.png}{Проверка состава коммита и исключения .env}{fig:14}
+\reportscreenshot{screenshots/9.png}{Коммит b9550bc и успешная отправка lab-4}{fig:9}
+
+\chapter{ВЫВОДЫ}
+Docker Compose описывает совместный запуск приложения, PostgreSQL и Redis. Зависимости по healthcheck обеспечили начальный порядок запуска. Кэш погоды с TTL 120 секунд проверен прямыми запросами к Redis и переходом api $\rightarrow$ cache. Три экземпляра приложения использовали общий кэш. После возврата к основному запуску заметки сохранились в именованном томе. Код опубликован в lab-4.
+
